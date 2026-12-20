@@ -2,7 +2,6 @@ import http from 'node:http';
 import os from 'node:os';
 import { Readable } from 'node:stream';
 import express from 'express';
-import QRCode from 'qrcode';
 import { WebSocketServer } from 'ws';
 import type {
   ClientRole,
@@ -12,20 +11,22 @@ import type {
   SearchSourceFilter,
 } from '../src/types.ts';
 import {
+  cancelQQMusicQrLogin,
   generateBiliQrLogin,
   generateNetEaseQrLogin,
+  generateQQMusicQrLogin,
   getChinaMainlandHeaders,
   importPlaylistFromUrl,
   isAllowedProxyUrl,
-  parseDirectInputOrSearch,
   pollBiliQrLogin,
   pollNetEaseQrLogin,
+  pollQQMusicQrLogin,
+  searchAndRankTracks,
   verifyBilibiliCookie,
-  verifyKugouCookie,
   verifyNetEaseCookie,
   verifyQQMusicCookie,
 } from './mediaProviders.ts';
-import { RoomManager, sanitizeRoomCode } from './roomManager.ts';
+import { RoomManager, type RoomManagerOptions, sanitizeRoomCode } from './roomManager.ts';
 import {
   createSkinModTemplate,
   ensureUserSkinModsFolder,
@@ -39,12 +40,12 @@ export interface SyncBeatAppBundle {
   attachWebSocket: (server: http.Server) => WebSocketServer;
 }
 
-export function createSyncBeatApp(): SyncBeatAppBundle {
+export function createSyncBeatApp(options?: RoomManagerOptions): SyncBeatAppBundle {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
-  const roomManager = new RoomManager();
+  const roomManager = new RoomManager(options);
   ensureUserSkinModsFolder();
 
   const HOST_SESSION_COOKIE = 'syncbeat_host_sess';
@@ -232,36 +233,6 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
     res.json({ roomCode: null, authenticated: false });
   });
 
-  app.post('/api/rooms/identity/bind', (req, res) => {
-    try {
-      const identityCode = typeof req.body?.identityCode === 'string' ? req.body.identityCode : '';
-      const currentRoomCode =
-        typeof req.body?.currentRoomCode === 'string' ? req.body.currentRoomCode : undefined;
-      const sourceCookieToken = currentRoomCode
-        ? getCookieTokenForRoom(req.headers.cookie, currentRoomCode)
-        : undefined;
-      const bound = roomManager.bindBilibiliIdentityCode(
-        identityCode,
-        currentRoomCode,
-        req.headers.authorization,
-        sourceCookieToken,
-      );
-      setHostSessionCookie(req, res, bound.roomCode, bound.token);
-      res.json({
-        ok: true,
-        roomCode: bound.roomCode,
-        token: bound.token,
-        isNewRoom: bound.isNewRoom,
-        migrated: bound.migrated,
-        state: bound.state,
-      });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : '哔哩哔哩直播间身份码绑定失败',
-      });
-    }
-  });
-
   app.get('/api/rooms/:roomCode', (req, res) => {
     const code = sanitizeRoomCode(req.params.roomCode);
     const cookieToken = getCookieTokenForRoom(req.headers.cookie, code);
@@ -311,6 +282,20 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
     res.json({ ok: true });
   });
 
+  app.post('/api/rooms/:roomCode/auth/migrate-local', (req, res) => {
+    const code = sanitizeRoomCode(req.params.roomCode);
+    const passcode = String(req.body?.passcode || '');
+    try {
+      const state = roomManager.migrateLockedRoomToLocal(code, passcode);
+      clearHostSessionCookie(req, res);
+      res.json({ ok: true, state });
+    } catch (err) {
+      res.status(401).json({
+        error: err instanceof Error ? err.message : '验证失败，无法迁移为本地工作区',
+      });
+    }
+  });
+
   app.patch('/api/rooms/:roomCode/meta', (req, res) => {
     const code = requireHost(req, res);
     if (!code) return;
@@ -322,13 +307,14 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
   // Multi-Source Search & Enqueue
   // ==========================================
   app.get('/api/rooms/:roomCode/search', async (req, res) => {
-    const code = sanitizeRoomCode(req.params.roomCode);
+    const code = requireHost(req, res);
+    if (!code) return;
     const q = String(req.query.q || '').trim();
     const sourceRaw = String(req.query.source || 'auto');
     const source: SearchSourceFilter =
       sourceRaw === 'netease' ||
       sourceRaw === 'qqmusic' ||
-      sourceRaw === 'kugou' ||
+      sourceRaw === 'bilibili' ||
       sourceRaw === 'bilibili_video' ||
       sourceRaw === 'bilibili_audio' ||
       sourceRaw === 'folia'
@@ -340,11 +326,16 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
       return;
     }
     try {
-      const cookieToken = getCookieTokenForRoom(req.headers.cookie, code);
-      const isHost = roomManager.isAuthorizedHost(code, req.headers.authorization, cookieToken);
-      const authCtx = isHost ? roomManager.getProviderAuthContext(code) : {};
-      const enabledSources = roomManager.getEnabledSources(code);
-      const results = await parseDirectInputOrSearch(q, source, authCtx, enabledSources);
+      const roomState = roomManager.getRoomState(code);
+      const authCtx = roomManager.getProviderAuthContext(code);
+      const results = await searchAndRankTracks(q, authCtx, {
+        preferredSource: source,
+        enabledLocalSources: roomState.rules.enabledLocalSources,
+        sourcePriority: roomState.rules.sourcePriority,
+        bilibiliMode: roomState.rules.bilibiliSourceMode,
+        mergeResults: roomState.rules.mergeSearchResults,
+        preferOriginal: roomState.rules.preferOriginalVersion,
+      });
       res.json({ results });
     } catch (err) {
       res.status(502).json({
@@ -355,16 +346,13 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
   });
 
   app.post('/api/rooms/:roomCode/queue', async (req, res) => {
-    const code = sanitizeRoomCode(req.params.roomCode);
+    const code = requireHost(req, res);
+    if (!code) return;
     const track = req.body?.track as SearchResultItem | undefined;
-    const requesterName = String(req.body?.requesterName || '观众').slice(0, 32);
+    const requesterName = String(req.body?.requesterName || '主播点歌').slice(0, 32);
     const requesterUid = req.body?.requesterUid ? String(req.body.requesterUid).slice(0, 32) : undefined;
-    const cookieToken = getCookieTokenForRoom(req.headers.cookie, code);
-    const isHost =
-      roomManager.isAuthorizedHost(code, req.headers.authorization, cookieToken) &&
-      (Boolean(req.headers.authorization) || !cookieToken || passesCookieCsrfCheck(req));
-    const bypassRules = Boolean(req.body?.bypassRules) && isHost;
-    const pin = Boolean(req.body?.pin) && isHost;
+    const bypassRules = req.body?.bypassRules !== false;
+    const pin = Boolean(req.body?.pin);
     const guardLevel = Number(req.body?.guardLevel || 0) as GuardLevel;
 
     if (!track?.sourceId || !track?.title) {
@@ -372,16 +360,10 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
       return;
     }
 
-    const roomState = roomManager.getRoomState(code);
-    if (!bypassRules && !roomState.rules.allowAudienceWebRequest) {
-      res.status(403).json({ error: '主播当前已关闭网页自助点歌，请通过直播间弹幕点歌' });
-      return;
-    }
-
     const result = await roomManager.enqueueTrack(code, track, {
       name: requesterName,
       uid: requesterUid,
-      guardLevel: isHost ? guardLevel : 0,
+      guardLevel,
       bypassRules,
       pin,
     });
@@ -426,16 +408,67 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
   app.patch('/api/rooms/:roomCode/playback', async (req, res) => {
     const code = requireHost(req, res);
     if (!code) return;
-    const state = await roomManager.updatePlayback(code, req.body || {});
+    const state = await roomManager.updatePlayback(code, req.body || {}, {
+      fromUser: true,
+      isProgressHeartbeat: false,
+    });
     res.json(state);
   });
 
-  app.post('/api/rooms/:roomCode/playback/fallback', async (req, res) => {
+  app.post('/api/rooms/:roomCode/playback/retry', async (req, res) => {
     const code = requireHost(req, res);
     if (!code) return;
-    const trackId = req.body?.trackId ? String(req.body.trackId) : undefined;
-    const result = await roomManager.fallbackCurrentTrackToBilibili(code, trackId);
+    const state = await roomManager.retryCurrentTrack(code);
+    res.json(state);
+  });
+
+  app.post('/api/rooms/:roomCode/playback/local-error', async (req, res) => {
+    const code = requireHost(req, res);
+    if (!code) return;
+    const trackId = req.body?.trackId ? String(req.body.trackId) : '';
+    const detail = typeof req.body?.detail === 'string' ? req.body.detail.slice(0, 200) : undefined;
+    if (!trackId) {
+      res.status(400).json({ error: '缺少曲目 ID' });
+      return;
+    }
+    const result = await roomManager.reportLocalPlaybackError(code, trackId, detail);
     res.json(result);
+  });
+
+  app.post('/api/rooms/:roomCode/playback/failed/:recordId/retry', async (req, res) => {
+    const code = requireHost(req, res);
+    if (!code) return;
+    try {
+      const state = await roomManager.retryFailedTrack(code, req.params.recordId);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '重试失败曲目出错' });
+    }
+  });
+
+  app.delete('/api/rooms/:roomCode/playback/failed', (req, res) => {
+    const code = requireHost(req, res);
+    if (!code) return;
+    const state = roomManager.clearFailedTracks(code);
+    res.json(state);
+  });
+
+  app.post('/api/rooms/:roomCode/tracks/rematch', (req, res) => {
+    const code = requireHost(req, res);
+    if (!code) return;
+    const listType = req.body?.listType === 'idle' ? 'idle' : req.body?.listType === 'queue' ? 'queue' : null;
+    const trackId = typeof req.body?.trackId === 'string' ? req.body.trackId : '';
+    const replacement = req.body?.replacement as SearchResultItem | undefined;
+    if (!listType || !trackId || !replacement?.sourceId || !replacement?.title) {
+      res.status(400).json({ error: '无效的重新匹配参数' });
+      return;
+    }
+    try {
+      const state = roomManager.rematchTrack(code, listType, trackId, replacement);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '重新匹配曲目失败' });
+    }
   });
 
   // ==========================================
@@ -546,7 +579,7 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
   });
 
   // ==========================================
-  // Portable Config Export / Import & QR Share
+  // Portable Config Export / Preview / Import & Diagnostics
   // ==========================================
   app.get('/api/rooms/:roomCode/export', (req, res) => {
     const code = requireHost(req, res);
@@ -555,29 +588,29 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
     res.json(snapshot);
   });
 
+  app.post('/api/rooms/:roomCode/import/preview', (req, res) => {
+    const code = requireHost(req, res);
+    if (!code) return;
+    const preview = roomManager.previewPortableConfigImport(req.body);
+    res.json(preview);
+  });
+
   app.post('/api/rooms/:roomCode/import', (req, res) => {
     const code = requireHost(req, res);
     if (!code) return;
-    const state = roomManager.importPortableConfig(code, req.body || {});
-    res.json(state);
+    try {
+      const state = roomManager.importPortableConfig(code, req.body || {});
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '导入配置失败' });
+    }
   });
 
-  app.get('/api/qrcode', async (req, res) => {
-    const text = String(req.query.text || '').trim();
-    if (!text || text.length > 512) {
-      res.status(400).json({ error: 'Invalid QR text' });
-      return;
-    }
-    try {
-      const dataUrl = await QRCode.toDataURL(text, {
-        width: 220,
-        margin: 2,
-        color: { dark: '#0f172a', light: '#ffffff' },
-      });
-      res.json({ dataUrl });
-    } catch {
-      res.status(500).json({ error: 'QR generation failed' });
-    }
+  app.get('/api/rooms/:roomCode/diagnostics', (req, res) => {
+    const code = requireHost(req, res);
+    if (!code) return;
+    const port = typeof req.socket?.localPort === 'number' ? req.socket.localPort : undefined;
+    res.json(roomManager.getRoomDiagnostics(code, port));
   });
 
   // ==========================================
@@ -750,7 +783,51 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
     res.json(state);
   });
 
-  // QQ Music Cookie Bind / Clear
+  // QQ Music QR Login + Cookie Fallback / Clear
+  app.post('/api/rooms/:roomCode/accounts/qqmusic/qr/generate', async (req, res) => {
+    const code = requireHost(req, res);
+    if (!code) return;
+    try {
+      const qr = await generateQQMusicQrLogin();
+      res.json(qr);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'QQ音乐二维码获取失败' });
+    }
+  });
+
+  app.post('/api/rooms/:roomCode/accounts/qqmusic/qr/poll', async (req, res) => {
+    const code = requireHost(req, res);
+    if (!code) return;
+    const qrSessionId = String(req.body?.qrSessionId || '').trim();
+    if (!qrSessionId) {
+      res.status(400).json({ error: '缺少 qrSessionId' });
+      return;
+    }
+    try {
+      const result = await pollQQMusicQrLogin(qrSessionId);
+      if (result.status === 'confirmed' && result.cookieString && result.profile) {
+        roomManager.setQQMusicSession(code, result.cookieString, result.profile);
+      }
+      res.json({
+        status: result.status,
+        message: result.message,
+        profile: result.profile,
+      });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : '轮询 QQ音乐登录状态失败' });
+    }
+  });
+
+  app.post('/api/rooms/:roomCode/accounts/qqmusic/qr/cancel', (req, res) => {
+    const code = requireHost(req, res);
+    if (!code) return;
+    const qrSessionId = String(req.body?.qrSessionId || '').trim();
+    if (qrSessionId) {
+      cancelQQMusicQrLogin(qrSessionId);
+    }
+    res.json({ ok: true });
+  });
+
   app.post('/api/rooms/:roomCode/accounts/qqmusic/cookie', async (req, res) => {
     const code = requireHost(req, res);
     if (!code) return;
@@ -775,32 +852,18 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
     res.json(state);
   });
 
-  // Kugou Music Cookie Bind / Clear
-  app.post('/api/rooms/:roomCode/accounts/kugou/cookie', async (req, res) => {
+  app.post('/api/rooms/:roomCode/accounts/verify', async (req, res) => {
     const code = requireHost(req, res);
     if (!code) return;
-    const rawCookie = String(req.body?.cookie || '').trim();
-    if (!rawCookie) {
-      res.status(400).json({ error: '请输入酷狗音乐 Cookie（如 kg_mid / token）' });
-      return;
-    }
     try {
-      const profile = await verifyKugouCookie(rawCookie);
-      const state = roomManager.setKugouSession(code, rawCookie, profile);
-      res.json({ ok: true, profile, state });
+      const state = await roomManager.verifyRoomAccounts(code);
+      res.json(state);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : '酷狗音乐凭证验证失败' });
+      res.status(500).json({ error: err instanceof Error ? err.message : '账号凭证复核失败' });
     }
   });
 
-  app.delete('/api/rooms/:roomCode/accounts/kugou', (req, res) => {
-    const code = requireHost(req, res);
-    if (!code) return;
-    const state = roomManager.clearKugouSession(code);
-    res.json(state);
-  });
-
-  // Folia Stage Local API Config & Health Test (Loopback-only)
+  // Folia Stage Local API Config, Auto-Detect & Health Test (Loopback-only)
   app.post('/api/rooms/:roomCode/folia/config', async (req, res) => {
     const code = requireHost(req, res);
     if (!code) return;
@@ -810,6 +873,19 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
         baseUrl: typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined,
         token: typeof req.body?.token === 'string' ? req.body.token : undefined,
         clearToken: Boolean(req.body?.clearToken),
+        takeoverMode:
+          typeof req.body?.takeoverMode === 'boolean' ? req.body.takeoverMode : undefined,
+        autoConnectOnStartup:
+          typeof req.body?.autoConnectOnStartup === 'boolean'
+            ? req.body.autoConnectOnStartup
+            : undefined,
+        autoReconnect:
+          typeof req.body?.autoReconnect === 'boolean' ? req.body.autoReconnect : undefined,
+        allowDanmakuControl:
+          typeof req.body?.allowDanmakuControl === 'boolean'
+            ? req.body.allowDanmakuControl
+            : undefined,
+        dismissUpgradeNotice: Boolean(req.body?.dismissUpgradeNotice),
         syncPlaybackToFolia:
           typeof req.body?.syncPlaybackToFolia === 'boolean'
             ? req.body.syncPlaybackToFolia
@@ -821,12 +897,31 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
     }
   });
 
+  app.post('/api/rooms/:roomCode/folia/autodetect', async (req, res) => {
+    const code = requireHost(req, res);
+    if (!code) return;
+    try {
+      const result = await roomManager.autoDetectFoliaBridge(code);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '自动检测本机 Folia 失败' });
+    }
+  });
+
   app.post('/api/rooms/:roomCode/folia/test', async (req, res) => {
     const code = requireHost(req, res);
     if (!code) return;
     try {
-      const state = await roomManager.testFoliaBridge(code);
-      res.json(state);
+      const outcome = await roomManager.testFoliaBridge(code, {
+        baseUrl: typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined,
+        token: typeof req.body?.token === 'string' ? req.body.token : undefined,
+      });
+      res.json({
+        ok: outcome.result.connected,
+        isTemporary: outcome.isTemporary,
+        result: outcome.result,
+        state: outcome.state,
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : '检测 Folia 连接失败' });
     }
@@ -894,9 +989,6 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
     }
     if (h.includes('qq.com') || h.includes('gtimg.cn')) {
       return 'https://y.qq.com/';
-    }
-    if (h.includes('kugou.') || h.includes('kgimg.com')) {
-      return 'https://www.kugou.com/';
     }
     return 'https://music.163.com/';
   }
@@ -1049,16 +1141,16 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
     wss.on('connection', (ws, req) => {
       const url = new URL(req.url || '/ws', `http://${req.headers.host || 'localhost'}`);
       const roomCode = sanitizeRoomCode(url.searchParams.get('room') || 'STUDIO-01');
-      const roleRaw = url.searchParams.get('role') || 'console';
-      const role: ClientRole =
-        roleRaw === 'remote' || roleRaw === 'overlay' || roleRaw === 'request'
-          ? roleRaw
-          : 'console';
+      const roleRaw = (url.searchParams.get('role') || 'console').toLowerCase();
+      if (roleRaw === 'remote' || roleRaw === 'request') {
+        ws.close(4410, 'Retired desktop entry');
+        return;
+      }
+      const role: ClientRole = roleRaw === 'overlay' ? 'overlay' : 'console';
       const label = url.searchParams.get('label') || undefined;
       const wsCookieToken = getCookieTokenForRoom(req.headers.cookie, roomCode);
       const initialPrivileged =
-        (role === 'console' || role === 'remote') &&
-        roomManager.isAuthorizedHost(roomCode, undefined, wsCookieToken);
+        role === 'console' && roomManager.isAuthorizedHost(roomCode, undefined, wsCookieToken);
 
       const clientId = roomManager.registerClient(roomCode, ws, role, label, initialPrivileged);
 
@@ -1074,7 +1166,7 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
             return;
           }
           if (msg.type === 'auth:upgrade') {
-            if (role === 'console' || role === 'remote') {
+            if (role === 'console') {
               const authHeader =
                 typeof msg.token === 'string' && msg.token.trim()
                   ? `Bearer ${msg.token.trim()}`
@@ -1092,9 +1184,11 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
           if (msg.type === 'playback:progress' && typeof msg.payload?.positionSec === 'number') {
             const authHeader = msg.token ? `Bearer ${msg.token}` : undefined;
             if (roomManager.isAuthorizedHost(roomCode, authHeader, wsCookieToken)) {
-              void roomManager.updatePlayback(roomCode, {
-                positionSec: msg.payload.positionSec,
-              });
+              void roomManager.updatePlayback(
+                roomCode,
+                { positionSec: msg.payload.positionSec },
+                { fromUser: false, isProgressHeartbeat: true },
+              );
             }
           }
         } catch {
@@ -1112,20 +1206,23 @@ export function createSyncBeatApp(): SyncBeatAppBundle {
   return { app, roomManager, attachWebSocket };
 }
 
-export function printServerUrls(port: number): void {
+export function printServerUrls(port: number, host = '127.0.0.1'): void {
+  const isLoopbackOnly = host === '127.0.0.1' || host === 'localhost' || host === '::1';
   console.log('');
   console.log('==================================================');
   console.log('  Vespertide 已启动');
-  console.log(`  本机访问:   http://localhost:${port}`);
-  const nets = os.networkInterfaces();
-  for (const addrs of Object.values(nets)) {
-    for (const addr of addrs || []) {
-      if (addr.family === 'IPv4' && !addr.internal) {
-        console.log(`  局域网互联: http://${addr.address}:${port}`);
+  console.log(`  本机访问:   http://127.0.0.1:${port}`);
+  if (!isLoopbackOnly) {
+    const nets = os.networkInterfaces();
+    for (const addrs of Object.values(nets)) {
+      for (const addr of addrs || []) {
+        if (addr.family === 'IPv4' && !addr.internal) {
+          console.log(`  局域网地址: http://${addr.address}:${port}`);
+        }
       }
     }
   }
-  console.log(`  OBS 透明源: http://localhost:${port}/?mode=overlay&room=STUDIO-01`);
+  console.log(`  OBS 透明源: http://127.0.0.1:${port}/?mode=overlay&room=STUDIO-01`);
   console.log('==================================================');
   console.log('');
 }

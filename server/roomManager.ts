@@ -4,17 +4,24 @@ import path from 'node:path';
 import type WebSocket from 'ws';
 import type {
   AccountProfile,
+  BilibiliSourceMode,
   ClientRole,
   ConfigurableMediaSource,
   ConnectedDevice,
   DanmakuEventItem,
+  FailedTrackRecord,
   GuardLevel,
+  LocalPlatformSource,
+  LocalPlaybackPolicy,
   MediaTrack,
   OverlayConfig,
+  PortableFoliaPreferences,
+  PortableImportPreview,
   PortableRoomConfig,
   RequestRuleConfig,
   RoomState,
   SearchResultItem,
+  SearchSourceFilter,
 } from '../src/types.ts';
 import { GLOBAL_OVERLAY_LIMITS, clampInt } from '../src/utils/overlayLayout.ts';
 import { BilibiliLiveBridge } from './bilibiliLive.ts';
@@ -27,25 +34,36 @@ import {
 } from './credentialVault.ts';
 import {
   DEFAULT_FOLIA_BASE_URL,
+  type FoliaConnectionCheckResult,
+  buildFoliaSongRef,
   checkFoliaStageConnection,
+  detectLocalFoliaConnection,
+  getFoliaPlayerStatus,
   sendFoliaStageControl,
   triggerFoliaStagePlay,
   validateFoliaBaseUrl,
 } from './foliaBridge.ts';
 import {
+  type FoliaMonitorStateUpdate,
+  FoliaPlayerMonitor,
+  estimateFoliaPositionMs,
+} from './foliaPlayerMonitor.ts';
+import {
   type ProviderAuthContext,
-  parseDirectInputOrSearch,
-  resolveBilibiliFallbackForTrack,
-  resolveTrackPlayback,
+  resolveLocalTrackWithPolicy,
+  searchAndRankTracks,
+  verifyBilibiliCookieDetailed,
+  verifyNetEaseCookieDetailed,
+  verifyQQMusicCookieDetailed,
 } from './mediaProviders.ts';
 
-const DATA_DIR = process.env.SYNCBEAT_DATA_DIR
-  ? path.resolve(process.env.SYNCBEAT_DATA_DIR)
-  : path.resolve(process.cwd(), 'data');
-const STORE_PATH = path.resolve(DATA_DIR, 'rooms.json');
-const IDENTITY_SALT_PATH = path.resolve(DATA_DIR, '.identity-salt');
 const HOST_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MAX_HOST_SESSIONS_PER_ROOM = 10;
+
+export interface RoomManagerOptions {
+  dataDir?: string;
+  skipStartupBackgroundTasks?: boolean;
+}
 
 interface RoomSecrets {
   hostPasscodeHash?: string; // scrypt salt:hash
@@ -54,6 +72,7 @@ interface RoomSecrets {
   bilibiliCookie?: string;
   neteaseCookie?: string;
   qqmusicCookie?: string;
+  /** Retained untouched in vault for rollback compatibility; never called at runtime */
   kugouCookie?: string;
   foliaToken?: string;
 }
@@ -65,9 +84,14 @@ interface ActiveRoom {
   clients: Map<string, { ws: WebSocket; device: ConnectedDevice; isPrivileged: boolean }>;
   userCooldowns: Map<string, number>;
   liveBridge: BilibiliLiveBridge;
+  foliaMonitor: FoliaPlayerMonitor;
+  activationSeq: number;
+  handledErrorTrackId: string | null;
+  triedFailoverKeys: Set<string>;
 }
 
-interface PersistedRoomSnapshot {
+export interface PersistedRoomSnapshot {
+  schemaVersion?: number;
   roomCode: string;
   roomName: string;
   hostPasscodeHash?: string;
@@ -82,6 +106,11 @@ interface PersistedRoomSnapshot {
   foliaBaseUrl?: string;
   foliaEnabled?: boolean;
   foliaSyncPlayback?: boolean;
+  foliaTakeoverMode?: boolean;
+  foliaAutoConnectOnStartup?: boolean;
+  foliaAutoReconnect?: boolean;
+  foliaAllowDanmakuControl?: boolean;
+  foliaUpgradeNotice?: string;
 }
 
 function defaultIdlePlaylist(): MediaTrack[] {
@@ -132,27 +161,204 @@ function defaultIdlePlaylist(): MediaTrack[] {
   ];
 }
 
+export const ALL_LOCAL_PLATFORMS: LocalPlatformSource[] = ['netease', 'qqmusic', 'bilibili'];
+
 export const ALL_CONFIGURABLE_SOURCES: ConfigurableMediaSource[] = [
   'netease',
   'qqmusic',
-  'kugou',
   'bilibili_video',
   'bilibili_audio',
   'folia',
 ];
 
-const VALID_SOURCE_SET = new Set<string>(ALL_CONFIGURABLE_SOURCES);
+const VALID_LOCAL_PLATFORM_SET = new Set<string>(ALL_LOCAL_PLATFORMS);
 
-function sanitizeEnabledSources(raw: unknown): ConfigurableMediaSource[] {
-  if (!Array.isArray(raw)) return [...ALL_CONFIGURABLE_SOURCES];
-  const unique: ConfigurableMediaSource[] = [];
-  for (const item of raw) {
-    if (typeof item === 'string' && VALID_SOURCE_SET.has(item)) {
-      const s = item as ConfigurableMediaSource;
-      if (!unique.includes(s)) unique.push(s);
+export function createDefaultLocalPlaybackPolicy(): LocalPlaybackPolicy {
+  return {
+    enableFailover: true,
+    skipWhenAllFailed: true,
+    resolveTimeoutSec: 10,
+    maxFailoverAttempts: 2,
+  };
+}
+
+export function sanitizeLocalPriority(raw: unknown): LocalPlatformSource[] {
+  const out: LocalPlatformSource[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string' && VALID_LOCAL_PLATFORM_SET.has(item)) {
+        const p = item as LocalPlatformSource;
+        if (!out.includes(p)) out.push(p);
+      }
     }
   }
-  return unique.length > 0 ? unique : [...ALL_CONFIGURABLE_SOURCES];
+  for (const p of ALL_LOCAL_PLATFORMS) {
+    if (!out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
+export function sanitizeEnabledLocalSources(raw: unknown): LocalPlatformSource[] {
+  if (!Array.isArray(raw)) return [...ALL_LOCAL_PLATFORMS];
+  const unique: LocalPlatformSource[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && VALID_LOCAL_PLATFORM_SET.has(item)) {
+      const p = item as LocalPlatformSource;
+      if (!unique.includes(p)) unique.push(p);
+    }
+  }
+  // IMPORTANT: allow empty [] when user disabled all local sources or migrated from Kugou/Folia-only
+  return unique;
+}
+
+export function sanitizeBilibiliMode(raw: unknown, fallback: BilibiliSourceMode = 'aggregate_and_fallback'): BilibiliSourceMode {
+  if (raw === 'aggregate_and_fallback' || raw === 'fallback_only' || raw === 'disabled') {
+    return raw;
+  }
+  return fallback;
+}
+
+export function deriveLegacyEnabledSources(
+  enabledLocal: LocalPlatformSource[],
+  bilibiliMode: BilibiliSourceMode,
+): ConfigurableMediaSource[] {
+  const out: ConfigurableMediaSource[] = [];
+  if (enabledLocal.includes('netease')) out.push('netease');
+  if (enabledLocal.includes('qqmusic')) out.push('qqmusic');
+  if (enabledLocal.includes('bilibili') && bilibiliMode === 'aggregate_and_fallback') {
+    out.push('bilibili_video', 'bilibili_audio');
+  }
+  return out;
+}
+
+export function migrateLegacyRules(rawInput?: Partial<RequestRuleConfig> | null): RequestRuleConfig {
+  const base = createDefaultRules();
+  if (!rawInput || typeof rawInput !== 'object') return base;
+
+  const isV2 =
+    Array.isArray(rawInput.enabledLocalSources) ||
+    typeof rawInput.bilibiliSourceMode === 'string';
+
+  let enabledLocalSources: LocalPlatformSource[];
+  let bilibiliSourceMode: BilibiliSourceMode;
+
+  if (isV2) {
+    enabledLocalSources = Array.isArray(rawInput.enabledLocalSources)
+      ? sanitizeEnabledLocalSources(rawInput.enabledLocalSources)
+      : [...base.enabledLocalSources];
+    bilibiliSourceMode = sanitizeBilibiliMode(
+      rawInput.bilibiliSourceMode,
+      enabledLocalSources.includes('bilibili') ? 'aggregate_and_fallback' : 'disabled',
+    );
+    // Keep enabledLocalSources consistent with bilibiliSourceMode
+    if (bilibiliSourceMode === 'aggregate_and_fallback' && !enabledLocalSources.includes('bilibili')) {
+      enabledLocalSources = [...enabledLocalSources, 'bilibili'];
+    } else if (bilibiliSourceMode !== 'aggregate_and_fallback') {
+      enabledLocalSources = enabledLocalSources.filter((s) => s !== 'bilibili');
+    }
+  } else {
+    // Legacy v1 migration: preserve Kugou-only / Folia-only (=> empty local sources)
+    // and preserve Bilibili fallback-only without silently enabling all platforms!
+    const legacyArr = Array.isArray(rawInput.enabledSources) ? rawInput.enabledSources : null;
+    if (legacyArr) {
+      const local: LocalPlatformSource[] = [];
+      if (legacyArr.includes('netease')) local.push('netease');
+      if (legacyArr.includes('qqmusic')) local.push('qqmusic');
+      const hadBiliInLegacy =
+        legacyArr.includes('bilibili_video') || legacyArr.includes('bilibili_audio');
+      if (hadBiliInLegacy) {
+        local.push('bilibili');
+        bilibiliSourceMode = 'aggregate_and_fallback';
+      } else if (rawInput.autoVipFallback === true) {
+        bilibiliSourceMode = 'fallback_only';
+      } else {
+        bilibiliSourceMode = 'disabled';
+      }
+      enabledLocalSources = local;
+    } else {
+      enabledLocalSources = [...base.enabledLocalSources];
+      bilibiliSourceMode =
+        rawInput.autoVipFallback === false ? 'disabled' : 'aggregate_and_fallback';
+      if (bilibiliSourceMode !== 'aggregate_and_fallback') {
+        enabledLocalSources = enabledLocalSources.filter((s) => s !== 'bilibili');
+      }
+    }
+  }
+
+  const rawPolicy = rawInput.localPlaybackPolicy;
+  const defaultPolicy = createDefaultLocalPlaybackPolicy();
+  const localPlaybackPolicy: LocalPlaybackPolicy = {
+    enableFailover:
+      typeof rawPolicy?.enableFailover === 'boolean'
+        ? rawPolicy.enableFailover
+        : typeof rawInput.autoVipFallback === 'boolean'
+          ? rawInput.autoVipFallback
+          : defaultPolicy.enableFailover,
+    skipWhenAllFailed:
+      typeof rawPolicy?.skipWhenAllFailed === 'boolean'
+        ? rawPolicy.skipWhenAllFailed
+        : defaultPolicy.skipWhenAllFailed,
+    resolveTimeoutSec: clampInt(
+      Number(rawPolicy?.resolveTimeoutSec ?? defaultPolicy.resolveTimeoutSec),
+      3,
+      30,
+    ),
+    maxFailoverAttempts: clampInt(
+      Number(rawPolicy?.maxFailoverAttempts ?? defaultPolicy.maxFailoverAttempts),
+      0,
+      5,
+    ),
+  };
+
+  const sourcePriority = sanitizeLocalPriority(rawInput.sourcePriority);
+  const derivedLegacy = deriveLegacyEnabledSources(enabledLocalSources, bilibiliSourceMode);
+
+  let defaultSource: RequestRuleConfig['defaultSource'] =
+    rawInput.defaultSource === 'netease' ||
+    rawInput.defaultSource === 'qqmusic' ||
+    rawInput.defaultSource === 'bilibili' ||
+    rawInput.defaultSource === 'bilibili_video' ||
+    rawInput.defaultSource === 'bilibili_audio' ||
+    rawInput.defaultSource === 'folia'
+      ? rawInput.defaultSource
+      : 'auto';
+  if (defaultSource === 'bilibili_video' || defaultSource === 'bilibili_audio') {
+    defaultSource = bilibiliSourceMode === 'aggregate_and_fallback' ? 'bilibili' : 'auto';
+  }
+  if (defaultSource === 'netease' && !enabledLocalSources.includes('netease')) {
+    defaultSource = 'auto';
+  }
+  if (defaultSource === 'qqmusic' && !enabledLocalSources.includes('qqmusic')) {
+    defaultSource = 'auto';
+  }
+
+  return {
+    ...base,
+    ...rawInput,
+    defaultSource,
+    enabledLocalSources,
+    sourcePriority,
+    bilibiliSourceMode,
+    mergeSearchResults:
+      typeof rawInput.mergeSearchResults === 'boolean' ? rawInput.mergeSearchResults : true,
+    preferOriginalVersion:
+      typeof rawInput.preferOriginalVersion === 'boolean' ? rawInput.preferOriginalVersion : true,
+    localPlaybackPolicy,
+    enabledSources: derivedLegacy,
+    autoVipFallback: localPlaybackPolicy.enableFailover && bilibiliSourceMode !== 'disabled',
+    // Desktop edition disables audience web request
+    allowAudienceWebRequest: false,
+  };
+}
+
+export function migrateLegacyTrack(track: MediaTrack): MediaTrack {
+  if (track.source === 'kugou') {
+    return {
+      ...track,
+      retiredSource: true,
+    };
+  }
+  return track;
 }
 
 export function createDefaultRules(): RequestRuleConfig {
@@ -162,9 +368,15 @@ export function createDefaultRules(): RequestRuleConfig {
     withdrawCommand: '撤回',
     pinCommand: '置顶',
     defaultSource: 'auto',
-    enabledSources: [...ALL_CONFIGURABLE_SOURCES],
+    enabledLocalSources: ['netease', 'qqmusic', 'bilibili'],
+    sourcePriority: ['netease', 'qqmusic', 'bilibili'],
+    bilibiliSourceMode: 'aggregate_and_fallback',
+    mergeSearchResults: true,
+    preferOriginalVersion: true,
+    localPlaybackPolicy: createDefaultLocalPlaybackPolicy(),
+    enabledSources: ['netease', 'qqmusic', 'bilibili_video', 'bilibili_audio'],
     autoVipFallback: true,
-    allowAudienceWebRequest: true,
+    allowAudienceWebRequest: false,
     allowVideoRequests: true,
     maxQueueSize: 40,
     maxPerUser: 3,
@@ -218,31 +430,31 @@ function verifyPasscode(passcode: string, storedHash: string): boolean {
 
 let cachedIdentityPepper: string | null = null;
 
-function getServerIdentityPepper(): string {
+function getServerIdentityPepper(dataDir: string): string {
   const fromEnv = (process.env.SYNCBEAT_IDENTITY_SALT || '').trim();
   if (fromEnv) return fromEnv;
-  if (cachedIdentityPepper) return cachedIdentityPepper;
+  const identitySaltPath = path.resolve(dataDir, '.identity-salt');
   try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
     }
-    if (IDENTITY_SALT_PATH.startsWith(DATA_DIR + path.sep)) {
-      if (fs.existsSync(IDENTITY_SALT_PATH)) {
-        const existing = fs.readFileSync(IDENTITY_SALT_PATH, 'utf8').trim();
+    if (identitySaltPath.startsWith(dataDir + path.sep)) {
+      if (fs.existsSync(identitySaltPath)) {
+        const existing = fs.readFileSync(identitySaltPath, 'utf8').trim();
         if (existing.length >= 32) {
-          cachedIdentityPepper = existing;
           return existing;
         }
       }
       const generated = crypto.randomBytes(32).toString('hex');
-      fs.writeFileSync(IDENTITY_SALT_PATH, generated, { encoding: 'utf8', mode: 0o600 });
-      cachedIdentityPepper = generated;
+      fs.writeFileSync(identitySaltPath, generated, { encoding: 'utf8', mode: 0o600 });
       return generated;
     }
   } catch {
     // Fallback to ephemeral in-memory pepper when filesystem is read-only
   }
-  cachedIdentityPepper = crypto.randomBytes(32).toString('hex');
+  if (!cachedIdentityPepper) {
+    cachedIdentityPepper = crypto.randomBytes(32).toString('hex');
+  }
   return cachedIdentityPepper;
 }
 
@@ -264,8 +476,13 @@ export function validateBilibiliIdentityCode(raw: string): string {
   return normalized;
 }
 
-export function deriveIdentityRoomCode(normalizedIdentityCode: string): string {
-  const pepper = getServerIdentityPepper();
+export function deriveIdentityRoomCode(normalizedIdentityCode: string, dataDir?: string): string {
+  const resolvedDir =
+    dataDir ||
+    (process.env.SYNCBEAT_DATA_DIR
+      ? path.resolve(process.env.SYNCBEAT_DATA_DIR)
+      : path.resolve(process.cwd(), 'data'));
+  const pepper = getServerIdentityPepper(resolvedDir);
   const derived = crypto
     .scryptSync(normalizedIdentityCode, `syncbeat-bili-id-v1:${pepper}`, 16)
     .toString('hex')
@@ -278,26 +495,78 @@ export class RoomManager {
   private rooms = new Map<string, ActiveRoom>();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private lastActiveRoomCode: string | null = null;
+  private readonly dataDir: string;
+  private readonly storePath: string;
+  private readonly backupV1Path: string;
+  private readonly skipStartupBackgroundTasks: boolean;
 
-  constructor() {
+  constructor(options: RoomManagerOptions = {}) {
+    this.dataDir = options.dataDir
+      ? path.resolve(options.dataDir)
+      : process.env.SYNCBEAT_DATA_DIR
+        ? path.resolve(process.env.SYNCBEAT_DATA_DIR)
+        : path.resolve(process.cwd(), 'data');
+    this.storePath = path.resolve(this.dataDir, 'rooms.json');
+    this.backupV1Path = path.resolve(this.dataDir, 'rooms.backup-v1.json');
+    this.skipStartupBackgroundTasks = Boolean(options.skipStartupBackgroundTasks);
     this.loadPersistedRooms();
+  }
+
+  getDataDir(): string {
+    return this.dataDir;
   }
 
   private loadPersistedRooms(): void {
     try {
-      const vault = loadEncryptedVault(DATA_DIR);
+      const vault = loadEncryptedVault(this.dataDir);
       if (vault.lastActiveRoomCode) {
         this.lastActiveRoomCode = sanitizeRoomCode(vault.lastActiveRoomCode);
       }
-      if (!fs.existsSync(STORE_PATH)) return;
-      const raw = fs.readFileSync(STORE_PATH, 'utf8');
+      if (!fs.existsSync(this.storePath)) return;
+      const raw = fs.readFileSync(this.storePath, 'utf8');
       const parsed = JSON.parse(raw) as Record<string, PersistedRoomSnapshot>;
-      for (const snap of Object.values(parsed)) {
-        if (!snap?.roomCode) continue;
+      const snapshots = Object.values(parsed).filter((s) => Boolean(s?.roomCode));
+      const needsV1Backup = snapshots.some((s) => s.schemaVersion !== 2);
+
+      // Write one-time backup before migrating v1 rooms.json so rollback is always safe
+      if (needsV1Backup && !fs.existsSync(this.backupV1Path)) {
+        try {
+          if (this.backupV1Path.startsWith(this.dataDir + path.sep)) {
+            fs.writeFileSync(this.backupV1Path, raw, 'utf8');
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
+      for (const snap of snapshots) {
         const code = sanitizeRoomCode(snap.roomCode);
         const creds = vault.rooms[code];
         const room = this.createActiveRoom(code, snap.roomName || `直播间 ${code}`, snap, creds);
         this.rooms.set(code, room);
+
+        if (!this.skipStartupBackgroundTasks) {
+          if (room.state.foliaBridge.enabled && room.state.foliaBridge.autoConnectOnStartup) {
+            room.foliaMonitor.configure({
+              enabled: true,
+              baseUrl: room.state.foliaBridge.baseUrl,
+              token: room.secrets.foliaToken,
+              autoReconnect: room.state.foliaBridge.autoReconnect,
+            });
+          }
+          // Background re-verification of persisted accounts (never wipes valid login on network error)
+          if (
+            room.secrets.bilibiliCookie ||
+            room.secrets.neteaseCookie ||
+            room.secrets.qqmusicCookie
+          ) {
+            void this.verifyRoomAccounts(code).catch(() => {});
+          }
+        }
+      }
+
+      if (needsV1Backup && snapshots.length > 0) {
+        this.savePersistedRooms();
       }
     } catch {
       // start fresh if store is empty or unreadable
@@ -320,15 +589,32 @@ export class RoomManager {
     this.savePersistedRooms();
   }
 
+  dispose(): void {
+    this.flushPersist();
+    for (const room of this.rooms.values()) {
+      try {
+        room.foliaMonitor.stop();
+      } catch {
+        // ignore
+      }
+      try {
+        room.liveBridge.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   private savePersistedRooms(): void {
     try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+      if (!fs.existsSync(this.dataDir)) {
+        fs.mkdirSync(this.dataDir, { recursive: true });
       }
-      if (!STORE_PATH.startsWith(DATA_DIR + path.sep)) return;
+      if (!this.storePath.startsWith(this.dataDir + path.sep)) return;
       const out: Record<string, PersistedRoomSnapshot> = {};
       for (const [code, room] of this.rooms.entries()) {
         out[code] = {
+          schemaVersion: 2,
           roomCode: code,
           roomName: room.state.roomName,
           hostPasscodeHash: room.secrets.hostPasscodeHash,
@@ -342,19 +628,25 @@ export class RoomManager {
           queue: room.state.queue,
           foliaBaseUrl: room.state.foliaBridge.baseUrl,
           foliaEnabled: room.state.foliaBridge.enabled,
-          foliaSyncPlayback: room.state.foliaBridge.syncPlaybackToFolia,
+          foliaSyncPlayback: false,
+          foliaTakeoverMode: room.state.foliaBridge.takeoverMode,
+          foliaAutoConnectOnStartup: room.state.foliaBridge.autoConnectOnStartup,
+          foliaAutoReconnect: room.state.foliaBridge.autoReconnect,
+          foliaAllowDanmakuControl: room.state.foliaBridge.allowDanmakuControl,
+          foliaUpgradeNotice: room.state.foliaBridge.upgradeNotice,
         };
       }
       const payload = JSON.stringify(out, null, 2);
-      const tmpPath = `${STORE_PATH}.tmp`;
+      const tmpPath = `${this.storePath}.tmp`;
       try {
         fs.writeFileSync(tmpPath, payload, 'utf8');
-        fs.renameSync(tmpPath, STORE_PATH);
+        fs.renameSync(tmpPath, this.storePath);
       } catch {
-        fs.writeFileSync(STORE_PATH, payload, 'utf8');
+        fs.writeFileSync(this.storePath, payload, 'utf8');
       }
 
       // Persist sensitive cookies, profiles & hashed host sessions in AES-256-GCM vault
+      // Note: legacy kugouCookie is preserved untouched for safe downgrade/rollback without ever invoking Kugou APIs
       const now = Date.now();
       const vaultRooms: Record<string, PersistedRoomCredentials> = {};
       for (const [code, room] of this.rooms.entries()) {
@@ -393,7 +685,7 @@ export class RoomManager {
         lastActiveRoomCode: this.lastActiveRoomCode || undefined,
         rooms: vaultRooms,
       };
-      saveEncryptedVault(DATA_DIR, vaultPayload);
+      saveEncryptedVault(this.dataDir, vaultPayload);
     } catch {
       // non-fatal on ephemeral container
     }
@@ -407,7 +699,8 @@ export class RoomManager {
   ): ActiveRoom {
     const emptyAccount: AccountProfile = { loggedIn: false };
     const hasPersistedIdle = Boolean(snap && Array.isArray(snap.idlePlaylist));
-    const idleList = hasPersistedIdle ? snap!.idlePlaylist : defaultIdlePlaylist();
+    const idleList = (hasPersistedIdle ? snap!.idlePlaylist : defaultIdlePlaylist()).map(migrateLegacyTrack);
+    const queueList = (Array.isArray(snap?.queue) ? snap!.queue : []).map(migrateLegacyTrack);
     const now = Date.now();
 
     const restoredSessions = new Map<string, number>();
@@ -430,10 +723,25 @@ export class RoomManager {
       profile?: AccountProfile,
     ): AccountProfile => {
       if (cookie && profile?.loggedIn) {
-        return { ...profile, loggedIn: true };
+        return {
+          ...profile,
+          loggedIn: true,
+          verificationStatus: profile.verificationStatus || 'pending',
+        };
       }
       return { ...emptyAccount };
     };
+
+    const isLegacySnap = Boolean(snap && snap.schemaVersion !== 2);
+    const migratedFromLegacySync = Boolean(isLegacySnap && snap?.foliaSyncPlayback);
+    const takeoverMode = isLegacySnap
+      ? false
+      : Boolean(snap?.foliaTakeoverMode);
+    const upgradeNotice = migratedFromLegacySync
+      ? '已从旧版「自动同步播放至 Folia」安全迁移：为避免本地与 Folia 同时出声，已切换为「本地播放模式」。如需由 Folia 统一出声并渲染歌词，请在「Folia 舞台」中开启「由 Folia 接管播放」。'
+      : snap?.foliaUpgradeNotice;
+
+    const migratedRules = migrateLegacyRules(snap?.rules);
 
     const state: RoomState = {
       roomCode,
@@ -448,24 +756,31 @@ export class RoomManager {
         volume: 0.8,
         muted: false,
         preferVideoMode: false,
+        playbackEngine: takeoverMode ? 'folia' : 'local',
       },
-      queue: snap?.queue || [],
+      queue: queueList,
       history: [],
       idlePlaylist: idleList,
-      rules: snap?.rules ? { ...createDefaultRules(), ...snap.rules } : createDefaultRules(),
+      rules: migratedRules,
       overlay: snap?.overlay ? { ...createDefaultOverlay(), ...snap.overlay } : createDefaultOverlay(),
       accounts: {
         bilibili: restoreAccount(creds?.bilibiliCookie, creds?.accounts?.bilibili),
         netease: restoreAccount(creds?.neteaseCookie, creds?.accounts?.netease),
         qqmusic: restoreAccount(creds?.qqmusicCookie, creds?.accounts?.qqmusic),
-        kugou: restoreAccount(creds?.kugouCookie, creds?.accounts?.kugou),
       },
       foliaBridge: {
         enabled: Boolean(snap?.foliaEnabled),
         connected: false,
+        connectionState: snap?.foliaEnabled ? 'waiting' : 'disabled',
+        wsConnected: false,
         baseUrl: snap?.foliaBaseUrl || DEFAULT_FOLIA_BASE_URL,
         hasToken: Boolean(creds?.foliaToken),
-        syncPlaybackToFolia: Boolean(snap?.foliaSyncPlayback),
+        syncPlaybackToFolia: false,
+        takeoverMode,
+        autoConnectOnStartup: snap?.foliaAutoConnectOnStartup !== false,
+        autoReconnect: snap?.foliaAutoReconnect !== false,
+        allowDanmakuControl: snap?.foliaAllowDanmakuControl !== false,
+        upgradeNotice,
       },
       liveBridge: {
         bilibiliRoomId: snap?.bilibiliRoomId || '',
@@ -476,11 +791,13 @@ export class RoomManager {
           id: `sys-${now}`,
           type: 'system',
           username: '系统',
-          content: `房间 ${roomCode} 已就绪，支持网易云、QQ音乐、酷狗、B站与 Folia 多音源同步点歌`,
+          content: `Vespertide 桌面直播台已就绪，支持网易云、QQ音乐、哔哩哔哩与 Folia 舞台单路播放`,
           timestamp: now,
         },
       ],
       devices: [],
+      obsOverlayCount: 0,
+      failedTracks: [],
     };
 
     const room: ActiveRoom = {
@@ -498,6 +815,18 @@ export class RoomManager {
       idleCustomized: Boolean(snap?.idleCustomized),
       clients: new Map(),
       userCooldowns: new Map(),
+      activationSeq: 0,
+      handledErrorTrackId: null,
+      triedFailoverKeys: new Set(),
+      foliaMonitor: new FoliaPlayerMonitor({
+        roomCode,
+        onStateChange: (update) => {
+          this.handleFoliaMonitorUpdate(room, update);
+        },
+        onManagedTrackEnded: (endedTrackId) => {
+          void this.handleManagedFoliaTrackEnded(room, endedTrackId);
+        },
+      }),
       liveBridge: new BilibiliLiveBridge({
         onStatus: (status) => {
           room.state.liveBridge = status;
@@ -541,7 +870,7 @@ export class RoomManager {
   }
 
   private redactTrackForPublic(track: MediaTrack): MediaTrack {
-    const { requesterUid: _uid, ...safeTrack } = track;
+    const { requesterUid: _uid, alternateCandidates: _alts, ...safeTrack } = track;
     return safeTrack;
   }
 
@@ -549,6 +878,8 @@ export class RoomManager {
     return {
       ...playback,
       currentTrack: playback.currentTrack ? this.redactTrackForPublic(playback.currentTrack) : null,
+      playbackError: undefined,
+      streamWarning: undefined,
     };
   }
 
@@ -568,14 +899,19 @@ export class RoomManager {
         bilibili: { loggedIn: false },
         netease: { loggedIn: false },
         qqmusic: { loggedIn: false },
-        kugou: { loggedIn: false },
       },
       foliaBridge: {
         enabled: false,
         connected: false,
+        connectionState: 'disabled',
+        wsConnected: false,
         baseUrl: '',
         hasToken: false,
         syncPlaybackToFolia: false,
+        takeoverMode: false,
+        autoConnectOnStartup: false,
+        autoReconnect: false,
+        allowDanmakuControl: false,
       },
       liveBridge: {
         bilibiliRoomId: '',
@@ -583,6 +919,8 @@ export class RoomManager {
       },
       danmakuLog: [],
       devices: [],
+      obsOverlayCount: state.obsOverlayCount,
+      failedTracks: [],
     };
   }
 
@@ -591,20 +929,50 @@ export class RoomManager {
     return includeHostData ? room.state : this.redactRoomStateForPublic(room.state);
   }
 
+  getFoliaSearchContext(rawCode: string): ProviderAuthContext['folia'] {
+    const room = this.getOrCreateRoom(rawCode);
+    if (!room.state.foliaBridge.enabled) return undefined;
+    return {
+      enabled: true,
+      baseUrl: room.state.foliaBridge.baseUrl,
+      token: room.secrets.foliaToken,
+    };
+  }
+
   getProviderAuthContext(rawCode: string): ProviderAuthContext {
     const room = this.getOrCreateRoom(rawCode);
     return {
       bilibili: room.secrets.bilibiliCookie,
       netease: room.secrets.neteaseCookie,
       qqmusic: room.secrets.qqmusicCookie,
-      kugou: room.secrets.kugouCookie,
-      folia: room.state.foliaBridge.enabled
-        ? {
-            enabled: true,
-            baseUrl: room.state.foliaBridge.baseUrl,
-            token: room.secrets.foliaToken,
-          }
-        : undefined,
+      folia: this.getFoliaSearchContext(rawCode),
+    };
+  }
+
+  getRoomDiagnostics(rawCode: string, port?: number): {
+    roomCode: string;
+    dataDir: string;
+    port?: number;
+    obsOverlayCount: number;
+    bilibiliRoomId: string;
+    bilibiliAnchorUid?: string;
+    hasHostPasscode: boolean;
+    identityBound: boolean;
+    foliaTakeoverMode: boolean;
+    foliaConnectionState: string;
+  } {
+    const room = this.getOrCreateRoom(rawCode);
+    return {
+      roomCode: room.state.roomCode,
+      dataDir: this.dataDir,
+      port,
+      obsOverlayCount: room.state.obsOverlayCount,
+      bilibiliRoomId: room.state.liveBridge.bilibiliRoomId,
+      bilibiliAnchorUid: room.state.accounts.bilibili.uid,
+      hasHostPasscode: room.state.hasHostPasscode,
+      identityBound: room.state.identityBound,
+      foliaTakeoverMode: room.state.foliaBridge.takeoverMode,
+      foliaConnectionState: room.state.foliaBridge.connectionState || 'disabled',
     };
   }
 
@@ -732,113 +1100,49 @@ export class RoomManager {
     return token;
   }
 
-  bindBilibiliIdentityCode(
-    rawIdentityCode: string,
-    sourceRoomCode?: string,
-    sourceAuthHeader?: string,
-    sourceCookieToken?: string,
-  ): {
-    roomCode: string;
-    token: string;
-    isNewRoom: boolean;
-    migrated: boolean;
-    state: RoomState;
-  } {
-    const normalized = validateBilibiliIdentityCode(rawIdentityCode);
-    const derivedCode = deriveIdentityRoomCode(normalized);
-    const existing = this.rooms.get(derivedCode);
+  /**
+   * Verify existing passcode or legacy Bilibili identity code, then migrate a locked room
+   * to an unlocked local desktop workspace while preserving all accounts, rules, queue, and idle playlist.
+   */
+  migrateLockedRoomToLocal(rawCode: string, passcodeOrIdentityCode: string): RoomState {
+    const room = this.getOrCreateRoom(rawCode);
+    if (!room.secrets.hostPasscodeHash && !room.secrets.identityCodeHash) {
+      return room.state;
+    }
+    const candidate = String(passcodeOrIdentityCode || '');
+    const matchedPasscode =
+      Boolean(room.secrets.hostPasscodeHash) &&
+      verifyPasscode(candidate, room.secrets.hostPasscodeHash!);
+    const matchedIdentity =
+      Boolean(room.secrets.identityCodeHash) &&
+      verifyPasscode(normalizeBilibiliIdentityCode(candidate), room.secrets.identityCodeHash!);
 
-    if (existing) {
-      if (
-        existing.secrets.identityCodeHash &&
-        !verifyPasscode(normalized, existing.secrets.identityCodeHash)
-      ) {
-        throw new Error('身份码校验未通过，请核对后重试');
-      }
-      if (!existing.secrets.identityCodeHash) {
-        existing.secrets.identityCodeHash = hashPasscode(normalized);
-        existing.state.identityBound = true;
-        existing.state.hasHostPasscode = true;
-      }
-      const token = this.issueHostToken(existing);
-      this.flushPersist();
-      return {
-        roomCode: derivedCode,
-        token,
-        isNewRoom: false,
-        migrated: false,
-        state: existing.state,
-      };
+    if (!matchedPasscode && !matchedIdentity) {
+      throw new Error('旧口令或身份码校验未通过，无法解除本地锁定');
     }
 
-    const room = this.createActiveRoom(derivedCode, `B站专属直播台 ${derivedCode.slice(-6)}`);
-    room.secrets.identityCodeHash = hashPasscode(normalized);
-    room.state.identityBound = true;
-    room.state.hasHostPasscode = true;
-
-    let migrated = false;
-    if (sourceRoomCode) {
-      const cleanSource = sanitizeRoomCode(sourceRoomCode);
-      const sourceRoom = this.rooms.get(cleanSource);
-      if (
-        sourceRoom &&
-        cleanSource !== derivedCode &&
-        !sourceRoom.state.identityBound &&
-        this.isAuthorizedHost(cleanSource, sourceAuthHeader, sourceCookieToken)
-      ) {
-        room.state.rules = { ...createDefaultRules(), ...sourceRoom.state.rules };
-        room.state.overlay = { ...createDefaultOverlay(), ...sourceRoom.state.overlay };
-        if (sourceRoom.idleCustomized && sourceRoom.state.idlePlaylist.length > 0) {
-          room.state.idlePlaylist = [...sourceRoom.state.idlePlaylist];
-          room.idleCustomized = true;
-        }
-        if (sourceRoom.state.liveBridge.bilibiliRoomId) {
-          room.state.liveBridge.bilibiliRoomId = sourceRoom.state.liveBridge.bilibiliRoomId;
-        }
-        if (sourceRoom.secrets.bilibiliCookie && sourceRoom.state.accounts.bilibili.loggedIn) {
-          room.secrets.bilibiliCookie = sourceRoom.secrets.bilibiliCookie;
-          room.state.accounts.bilibili = { ...sourceRoom.state.accounts.bilibili };
-          sourceRoom.secrets.bilibiliCookie = undefined;
-          sourceRoom.state.accounts.bilibili = { loggedIn: false };
-        }
-        if (sourceRoom.secrets.neteaseCookie && sourceRoom.state.accounts.netease.loggedIn) {
-          room.secrets.neteaseCookie = sourceRoom.secrets.neteaseCookie;
-          room.state.accounts.netease = { ...sourceRoom.state.accounts.netease };
-          sourceRoom.secrets.neteaseCookie = undefined;
-          sourceRoom.state.accounts.netease = { loggedIn: false };
-        }
-        if (sourceRoom.secrets.qqmusicCookie && sourceRoom.state.accounts.qqmusic.loggedIn) {
-          room.secrets.qqmusicCookie = sourceRoom.secrets.qqmusicCookie;
-          room.state.accounts.qqmusic = { ...sourceRoom.state.accounts.qqmusic };
-          sourceRoom.secrets.qqmusicCookie = undefined;
-          sourceRoom.state.accounts.qqmusic = { loggedIn: false };
-        }
-        if (sourceRoom.secrets.kugouCookie && sourceRoom.state.accounts.kugou.loggedIn) {
-          room.secrets.kugouCookie = sourceRoom.secrets.kugouCookie;
-          room.state.accounts.kugou = { ...sourceRoom.state.accounts.kugou };
-          sourceRoom.secrets.kugouCookie = undefined;
-          sourceRoom.state.accounts.kugou = { loggedIn: false };
-        }
-        if (sourceRoom.secrets.foliaToken) {
-          room.secrets.foliaToken = sourceRoom.secrets.foliaToken;
-          room.state.foliaBridge = { ...sourceRoom.state.foliaBridge };
-          sourceRoom.secrets.foliaToken = undefined;
-        }
-        migrated = true;
+    room.secrets.hostPasscodeHash = undefined;
+    room.secrets.identityCodeHash = undefined;
+    room.secrets.hostSessions.clear();
+    room.state.hasHostPasscode = false;
+    room.state.identityBound = false;
+    for (const client of room.clients.values()) {
+      if (client.device.role === 'console') {
+        client.isPrivileged = true;
       }
     }
-
-    this.rooms.set(derivedCode, room);
-    const token = this.issueHostToken(room);
+    this.lastActiveRoomCode = room.state.roomCode;
     this.flushPersist();
+    this.broadcastRoomState(room);
+    return room.state;
+  }
 
-    return {
-      roomCode: derivedCode,
-      token,
-      isNewRoom: true,
-      migrated,
-      state: room.state,
-    };
+  private recomputeObsOverlayCount(room: ActiveRoom): void {
+    let count = 0;
+    for (const c of room.clients.values()) {
+      if (c.device.role === 'overlay') count += 1;
+    }
+    room.state.obsOverlayCount = count;
   }
 
   registerClient(
@@ -851,7 +1155,7 @@ export class RoomManager {
     const room = this.getOrCreateRoom(rawCode);
     const clientId = crypto.randomUUID();
     const roleLabelMap: Record<ClientRole, string> = {
-      console: '主控台',
+      console: '桌面主控台',
       remote: '副屏遥控',
       overlay: 'OBS组件',
       request: '观众点歌',
@@ -862,17 +1166,26 @@ export class RoomManager {
       label: label || roleLabelMap[role],
       connectedAt: Date.now(),
     };
-    const privileged = Boolean(isPrivileged && (role === 'console' || role === 'remote'));
+    const privileged = Boolean(isPrivileged && role === 'console');
     room.clients.set(clientId, { ws, device, isPrivileged: privileged });
     room.state.devices = Array.from(room.clients.values()).map((c) => c.device);
+    this.recomputeObsOverlayCount(room);
 
     // Send scoped initial state based on client role & host authorization
     this.safeSend(ws, {
       type: 'room:state',
       payload: privileged ? room.state : this.redactRoomStateForPublic(room.state),
     });
-    // Notify privileged host consoles of updated device list only
-    this.broadcast(room, { type: 'devices:update', payload: room.state.devices }, true);
+    // Notify privileged host consoles of updated device list & real OBS overlay count
+    this.broadcast(
+      room,
+      {
+        type: 'devices:update',
+        payload: room.state.devices,
+        obsOverlayCount: room.state.obsOverlayCount,
+      },
+      true,
+    );
     return clientId;
   }
 
@@ -882,7 +1195,7 @@ export class RoomManager {
     if (!room) return;
     const client = room.clients.get(clientId);
     if (!client) return;
-    const canBePrivileged = client.device.role === 'console' || client.device.role === 'remote';
+    const canBePrivileged = client.device.role === 'console';
     const nextPrivileged = Boolean(isPrivileged && canBePrivileged);
     client.isPrivileged = nextPrivileged;
     this.safeSend(client.ws, {
@@ -897,7 +1210,16 @@ export class RoomManager {
     if (!room) return;
     room.clients.delete(clientId);
     room.state.devices = Array.from(room.clients.values()).map((c) => c.device);
-    this.broadcast(room, { type: 'devices:update', payload: room.state.devices }, true);
+    this.recomputeObsOverlayCount(room);
+    this.broadcast(
+      room,
+      {
+        type: 'devices:update',
+        payload: room.state.devices,
+        obsOverlayCount: room.state.obsOverlayCount,
+      },
+      true,
+    );
   }
 
   private safeSend(ws: WebSocket, msg: unknown): void {
@@ -1076,30 +1398,182 @@ export class RoomManager {
     return room.state;
   }
 
-  setKugouSession(rawCode: string, cookieString: string, profile: AccountProfile): RoomState {
+  async verifyRoomAccounts(rawCode: string): Promise<RoomState> {
     const room = this.getOrCreateRoom(rawCode);
-    room.secrets.kugouCookie = cookieString;
-    room.state.accounts.kugou = profile;
-    this.lastActiveRoomCode = room.state.roomCode;
-    this.flushPersist();
-    this.pushDanmakuEvent(room, {
-      id: `acc-${crypto.randomUUID()}`,
-      type: 'system',
-      username: '账号中心',
-      content: `酷狗音乐账号已绑定：${profile.nickname}（${profile.vipLabel || '已验证'}）`,
-      timestamp: Date.now(),
-    });
-    this.broadcastRoomState(room);
+    let changed = false;
+
+    const tasks: Array<Promise<void>> = [];
+
+    if (room.secrets.bilibiliCookie && room.state.accounts.bilibili.loggedIn) {
+      tasks.push(
+        verifyBilibiliCookieDetailed(room.secrets.bilibiliCookie).then((res) => {
+          if (!room.secrets.bilibiliCookie) return;
+          if (res.ok && res.profile) {
+            room.state.accounts.bilibili = res.profile;
+          } else if (res.status === 'network_error') {
+            room.state.accounts.bilibili = {
+              ...room.state.accounts.bilibili,
+              verificationStatus: 'pending',
+              verificationMessage: '暂未验证（网络异常，已保留登录状态）',
+            };
+          } else {
+            room.state.accounts.bilibili = {
+              ...room.state.accounts.bilibili,
+              verificationStatus: 'invalid',
+              verificationMessage: res.error || 'B站登录态已失效，请重新扫码',
+            };
+          }
+          changed = true;
+        }),
+      );
+    }
+
+    if (room.secrets.neteaseCookie && room.state.accounts.netease.loggedIn) {
+      tasks.push(
+        verifyNetEaseCookieDetailed(room.secrets.neteaseCookie).then((res) => {
+          if (!room.secrets.neteaseCookie) return;
+          if (res.ok && res.profile) {
+            room.state.accounts.netease = res.profile;
+          } else if (res.status === 'network_error') {
+            room.state.accounts.netease = {
+              ...room.state.accounts.netease,
+              verificationStatus: 'pending',
+              verificationMessage: '暂未验证（网络异常，已保留登录状态）',
+            };
+          } else {
+            room.state.accounts.netease = {
+              ...room.state.accounts.netease,
+              verificationStatus: 'invalid',
+              verificationMessage: res.error || '网易云登录态已失效，请重新扫码',
+            };
+          }
+          changed = true;
+        }),
+      );
+    }
+
+    if (room.secrets.qqmusicCookie && room.state.accounts.qqmusic.loggedIn) {
+      tasks.push(
+        verifyQQMusicCookieDetailed(room.secrets.qqmusicCookie).then((res) => {
+          if (!room.secrets.qqmusicCookie) return;
+          if (res.ok && res.profile) {
+            room.state.accounts.qqmusic = res.profile;
+          } else if (res.status === 'network_error') {
+            room.state.accounts.qqmusic = {
+              ...room.state.accounts.qqmusic,
+              verificationStatus: 'pending',
+              verificationMessage: '暂未验证（网络异常，已保留登录状态）',
+            };
+          } else {
+            room.state.accounts.qqmusic = {
+              ...room.state.accounts.qqmusic,
+              verificationStatus: 'invalid',
+              verificationMessage: res.error || 'QQ音乐登录态已失效，请重新扫码',
+            };
+          }
+          changed = true;
+        }),
+      );
+    }
+
+    await Promise.all(tasks);
+    if (changed) {
+      this.schedulePersist();
+      this.broadcastRoomState(room);
+    }
     return room.state;
   }
 
-  clearKugouSession(rawCode: string): RoomState {
-    const room = this.getOrCreateRoom(rawCode);
-    room.secrets.kugouCookie = undefined;
-    room.state.accounts.kugou = { loggedIn: false };
-    this.flushPersist();
+  private handleFoliaMonitorUpdate(room: ActiveRoom, update: FoliaMonitorStateUpdate): void {
+    const snap = update.snapshot;
+    const currentFoliaTitle = snap?.current?.title
+      ? snap.current.artist
+        ? `${snap.current.title} - ${snap.current.artist}`
+        : snap.current.title
+      : undefined;
+    const currentPosSec = snap ? Math.max(0, Math.floor(estimateFoliaPositionMs(snap, Date.now()) / 1000)) : undefined;
+    const currentDurSec = snap && snap.durationMs > 0 ? Math.round(snap.durationMs / 1000) : undefined;
+
+    room.state.foliaBridge = {
+      ...room.state.foliaBridge,
+      connected: update.connected,
+      connectionState: update.connectionState,
+      wsConnected: update.wsConnected,
+      statusMessage: update.statusMessage,
+      lastErrorCode: update.lastErrorCode,
+      currentFoliaTitle,
+      currentPositionSec: currentPosSec,
+      currentDurationSec: currentDurSec,
+      playerState: snap?.playerState,
+      playbackContext: snap?.playbackContext,
+      controlCapabilities: snap?.controlCapabilities,
+      lastCheckedAt: Date.now(),
+    };
+
+    // Synchronize inbound Folia state to local playback ONLY in Folia takeover mode
+    let playbackUpdated = false;
+    if (room.state.playback.playbackEngine === 'folia' && room.state.playback.currentTrack) {
+      if (snap && room.state.playback.externalPlaybackStarted) {
+        const estPosMs = estimateFoliaPositionMs(snap, Date.now());
+        const nextDurationSec =
+          snap.durationMs > 0
+            ? Math.round(snap.durationMs / 1000)
+            : room.state.playback.foliaDurationSec || room.state.playback.currentTrack.durationSec;
+        if (nextDurationSec > 0 && room.state.playback.currentTrack.durationSec <= 0) {
+          room.state.playback.currentTrack.durationSec = nextDurationSec;
+        }
+        room.state.playback = {
+          ...room.state.playback,
+          isPlaying: snap.playerState === 'PLAYING',
+          positionSec: Math.max(0, Math.floor(estPosMs / 1000)),
+          updatedAt: Date.now(),
+          foliaPlayerState: snap.playerState,
+          foliaPlaybackContext: snap.playbackContext,
+          foliaSampledAtMs: snap.sampledAtMs,
+          foliaDurationSec: nextDurationSec,
+          foliaControlCapabilities: snap.controlCapabilities,
+          playbackError:
+            update.connectionState === 'reconnecting'
+              ? 'Folia 外部播放器已断开，正在重新连接（队列已保留）…'
+              : update.connectionState === 'auth_failed'
+                ? 'Folia Bearer Token 校验失败，请在「Folia 舞台」中核对令牌（队列已保留）。'
+                : undefined,
+          streamWarning:
+            update.connectionState === 'reconnecting'
+              ? 'Folia 外部播放器已断开，正在重新连接…'
+              : update.connectionState === 'auth_failed'
+                ? 'Folia Bearer Token 校验失败，请在「Folia 舞台」中核对令牌。'
+                : undefined,
+        };
+        playbackUpdated = true;
+      } else if (
+        update.connectionState === 'reconnecting' ||
+        update.connectionState === 'auth_failed'
+      ) {
+        const errMsg =
+          update.connectionState === 'auth_failed'
+            ? 'Folia Bearer Token 校验失败，请在「Folia 舞台」中核对令牌（队列已保留）。'
+            : 'Folia 外部播放器已断开，正在重新连接（队列已保留）…';
+        room.state.playback = {
+          ...room.state.playback,
+          playbackError: errMsg,
+          streamWarning: errMsg,
+          updatedAt: Date.now(),
+        };
+        playbackUpdated = true;
+      }
+    }
+
     this.broadcastRoomState(room);
-    return room.state;
+    if (playbackUpdated) {
+      this.broadcastPlaybackUpdate(room);
+    }
+  }
+
+  private async handleManagedFoliaTrackEnded(room: ActiveRoom, endedTrackId: string): Promise<void> {
+    if (room.state.playback.playbackEngine !== 'folia') return;
+    if (room.state.playback.currentTrack?.id !== endedTrackId) return;
+    await this.playNext(room.state.roomCode);
   }
 
   async configureFoliaBridge(
@@ -1109,10 +1583,21 @@ export class RoomManager {
       baseUrl?: string;
       token?: string;
       clearToken?: boolean;
+      takeoverMode?: boolean;
+      autoConnectOnStartup?: boolean;
+      autoReconnect?: boolean;
+      allowDanmakuControl?: boolean;
+      dismissUpgradeNotice?: boolean;
+      /** Legacy alias ignored for dual output */
       syncPlaybackToFolia?: boolean;
     },
   ): Promise<RoomState> {
     const room = this.getOrCreateRoom(rawCode);
+    const prevEnabled = room.state.foliaBridge.enabled;
+    const prevBaseUrl = room.state.foliaBridge.baseUrl;
+    const prevToken = room.secrets.foliaToken;
+    const prevTakeover = room.state.foliaBridge.takeoverMode;
+
     const nextBaseUrl = cfg.baseUrl !== undefined ? cfg.baseUrl : room.state.foliaBridge.baseUrl;
     const validated = validateFoliaBaseUrl(nextBaseUrl);
     if (!validated.ok || !validated.url) {
@@ -1126,28 +1611,145 @@ export class RoomManager {
     }
 
     const enabled = typeof cfg.enabled === 'boolean' ? cfg.enabled : room.state.foliaBridge.enabled;
-    const syncPlayback =
-      typeof cfg.syncPlaybackToFolia === 'boolean'
-        ? cfg.syncPlaybackToFolia
-        : room.state.foliaBridge.syncPlaybackToFolia;
+    const requestedTakeover =
+      typeof cfg.takeoverMode === 'boolean' ? cfg.takeoverMode : prevTakeover;
+    const nextTakeover = enabled ? requestedTakeover : false;
+
+    const autoConnectOnStartup =
+      typeof cfg.autoConnectOnStartup === 'boolean'
+        ? cfg.autoConnectOnStartup
+        : room.state.foliaBridge.autoConnectOnStartup;
+    const autoReconnect =
+      typeof cfg.autoReconnect === 'boolean'
+        ? cfg.autoReconnect
+        : room.state.foliaBridge.autoReconnect;
+    const allowDanmakuControl =
+      typeof cfg.allowDanmakuControl === 'boolean'
+        ? cfg.allowDanmakuControl
+        : room.state.foliaBridge.allowDanmakuControl;
+
+    // Single-output mode switch protection:
+    // Switching Folia -> Local: pause Vespertide-managed Folia track first and confirm before releasing takeover
+    if (prevTakeover && !nextTakeover) {
+      const managedActive =
+        room.foliaMonitor.hasManagedTrack() &&
+        room.state.playback.playbackEngine === 'folia' &&
+        room.state.playback.isPlaying &&
+        room.state.foliaBridge.connected;
+
+      if (managedActive) {
+        const pauseRes = await sendFoliaStageControl(
+          'pause',
+          room.state.foliaBridge.baseUrl,
+          room.secrets.foliaToken,
+          { capabilities: room.state.playback.foliaControlCapabilities },
+        );
+        if (!pauseRes.ok && pauseRes.errorKind !== 'network') {
+          // Verify whether Folia is already paused/idle before rejecting switch
+          const verifyStatus = await getFoliaPlayerStatus(
+            room.state.foliaBridge.baseUrl,
+            room.secrets.foliaToken,
+          );
+          if (verifyStatus.ok && verifyStatus.snapshot?.playerState === 'PLAYING') {
+            throw new Error(
+              '无法确认暂停 Folia 正在播放的曲目，为避免双端同时出声已取消切换，请先手动暂停 Folia 后重试。',
+            );
+          }
+        }
+      }
+      room.activationSeq += 1;
+      room.foliaMonitor.clearManagedTrack();
+      room.state.playback = {
+        ...room.state.playback,
+        isPlaying: false,
+        playbackEngine: 'local',
+        externalPlaybackStarted: undefined,
+        resolvedStreamUrl: undefined,
+        resolvedEmbedUrl: undefined,
+        updatedAt: Date.now(),
+      };
+    }
+
+    // Switching Local -> Folia Takeover: immediately stop/clear local audio output
+    if (!prevTakeover && nextTakeover) {
+      room.activationSeq += 1;
+      room.handledErrorTrackId = null;
+      room.state.playback = {
+        ...room.state.playback,
+        isPlaying: false,
+        playbackEngine: 'folia',
+        resolvedStreamUrl: undefined,
+        resolvedEmbedUrl: undefined,
+        externalPlaybackStarted: false,
+        streamWarning: undefined,
+        playbackError: undefined,
+        updatedAt: Date.now(),
+      };
+    }
 
     room.state.foliaBridge = {
       ...room.state.foliaBridge,
       enabled,
       baseUrl: validated.url,
       hasToken: Boolean(room.secrets.foliaToken),
-      syncPlaybackToFolia: syncPlayback,
+      syncPlaybackToFolia: false,
+      takeoverMode: nextTakeover,
+      autoConnectOnStartup,
+      autoReconnect,
+      allowDanmakuControl,
+      upgradeNotice: cfg.dismissUpgradeNotice ? undefined : room.state.foliaBridge.upgradeNotice,
     };
+
+    const connectionParamsChanged =
+      prevEnabled !== enabled ||
+      prevBaseUrl !== validated.url ||
+      prevToken !== room.secrets.foliaToken;
 
     if (enabled) {
       const check = await checkFoliaStageConnection(validated.url, room.secrets.foliaToken);
-      room.state.foliaBridge.connected = check.connected;
-      room.state.foliaBridge.currentFoliaTitle = check.currentFoliaTitle;
-      room.state.foliaBridge.statusMessage = check.statusMessage;
+      room.state.foliaBridge = {
+        ...room.state.foliaBridge,
+        connected: check.connected,
+        connectionState: check.connectionState,
+        currentFoliaTitle: check.currentFoliaTitle,
+        playerState: check.playerState,
+        playbackContext: check.playbackContext,
+        controlCapabilities: check.controlCapabilities,
+        statusMessage: check.statusMessage,
+        lastErrorCode: check.errorCode,
+        lastCheckedAt: Date.now(),
+      };
+      if (connectionParamsChanged || !room.foliaMonitor.isWsConnected()) {
+        room.foliaMonitor.configure({
+          enabled: true,
+          baseUrl: validated.url,
+          token: room.secrets.foliaToken,
+          initialCheck: check,
+          autoReconnect,
+        });
+      }
     } else {
-      room.state.foliaBridge.connected = false;
-      room.state.foliaBridge.currentFoliaTitle = undefined;
-      room.state.foliaBridge.statusMessage = 'Folia Stage 联动已停用';
+      room.foliaMonitor.configure({
+        enabled: false,
+        baseUrl: validated.url,
+        autoReconnect: false,
+      });
+      room.state.foliaBridge = {
+        ...room.state.foliaBridge,
+        connected: false,
+        connectionState: 'disabled',
+        wsConnected: false,
+        takeoverMode: false,
+        currentFoliaTitle: undefined,
+        currentPositionSec: undefined,
+        currentDurationSec: undefined,
+        playerState: undefined,
+        playbackContext: undefined,
+        controlCapabilities: undefined,
+        lastErrorCode: undefined,
+        statusMessage: 'Folia Stage 连接已关闭',
+        lastCheckedAt: Date.now(),
+      };
     }
 
     this.flushPersist();
@@ -1155,20 +1757,115 @@ export class RoomManager {
     return room.state;
   }
 
-  async testFoliaBridge(rawCode: string): Promise<RoomState> {
+  async autoDetectFoliaBridge(
+    rawCode: string,
+    customConnectionFilePath?: string,
+  ): Promise<{
+    ok: boolean;
+    found: boolean;
+    connected: boolean;
+    connectionState: RoomState['foliaBridge']['connectionState'];
+    baseUrl?: string;
+    hasToken: boolean;
+    message: string;
+    state: RoomState;
+  }> {
     const room = this.getOrCreateRoom(rawCode);
-    const check = await checkFoliaStageConnection(
-      room.state.foliaBridge.baseUrl,
-      room.secrets.foliaToken,
-    );
-    room.state.foliaBridge = {
-      ...room.state.foliaBridge,
-      connected: check.connected,
-      currentFoliaTitle: check.currentFoliaTitle,
-      statusMessage: check.statusMessage,
+    const detected = await detectLocalFoliaConnection(customConnectionFilePath);
+    if (!detected.baseUrl) {
+      return {
+        ok: false,
+        found: false,
+        connected: false,
+        connectionState: room.state.foliaBridge.connectionState,
+        hasToken: Boolean(room.secrets.foliaToken),
+        message: detected.error || '未检测到可用的本机 Folia Stage 配置',
+        state: room.state,
+      };
+    }
+
+    // Save detected address and token strictly on Node.js backend (NEVER return raw token to frontend)
+    if (detected.token) {
+      room.secrets.foliaToken = detected.token;
+    }
+
+    const nextState = await this.configureFoliaBridge(rawCode, {
+      enabled: true,
+      baseUrl: detected.baseUrl,
+      token: detected.token,
+    });
+
+    return {
+      ok: nextState.foliaBridge.connected,
+      found: true,
+      connected: nextState.foliaBridge.connected,
+      connectionState: nextState.foliaBridge.connectionState,
+      baseUrl: nextState.foliaBridge.baseUrl,
+      hasToken: nextState.foliaBridge.hasToken,
+      message:
+        nextState.foliaBridge.statusMessage ||
+        detected.checkResult?.statusMessage ||
+        detected.error ||
+        '已检测到本机 Folia Stage 配置',
+      state: nextState,
     };
-    this.broadcastRoomState(room);
-    return room.state;
+  }
+
+  async testFoliaBridge(
+    rawCode: string,
+    override?: { baseUrl?: string; token?: string },
+  ): Promise<{
+    result: FoliaConnectionCheckResult;
+    isTemporary: boolean;
+    state: RoomState;
+  }> {
+    const room = this.getOrCreateRoom(rawCode);
+    const candidateBaseUrl =
+      typeof override?.baseUrl === 'string' && override.baseUrl.trim()
+        ? override.baseUrl.trim()
+        : room.state.foliaBridge.baseUrl;
+    const candidateToken =
+      typeof override?.token === 'string' && override.token.trim()
+        ? override.token.trim()
+        : room.secrets.foliaToken;
+
+    const validated = validateFoliaBaseUrl(candidateBaseUrl);
+    if (!validated.ok || !validated.url) {
+      const invalidResult: FoliaConnectionCheckResult = {
+        connected: false,
+        connectionState: 'unavailable',
+        statusMessage: validated.error || 'Folia Stage 地址无效',
+        errorKind: 'validation',
+        errorCode: 'INVALID_BASE_URL',
+      };
+      return { result: invalidResult, isTemporary: true, state: room.state };
+    }
+
+    const isTemporary =
+      validated.url !== room.state.foliaBridge.baseUrl ||
+      (typeof override?.token === 'string' &&
+        override.token.trim().length > 0 &&
+        override.token.trim() !== (room.secrets.foliaToken || ''));
+
+    const check = await checkFoliaStageConnection(validated.url, candidateToken);
+
+    if (!isTemporary) {
+      room.state.foliaBridge = {
+        ...room.state.foliaBridge,
+        connected: check.connected,
+        connectionState: room.state.foliaBridge.enabled ? check.connectionState : 'disabled',
+        currentFoliaTitle: check.currentFoliaTitle,
+        playerState: check.playerState,
+        playbackContext: check.playbackContext,
+        controlCapabilities: check.controlCapabilities,
+        statusMessage: check.statusMessage,
+        lastErrorCode: check.errorCode,
+        lastCheckedAt: Date.now(),
+      };
+      this.broadcastRoomState(room);
+    }
+
+    return { result: check, isTemporary, state: room.state };
   }
 
   async connectBilibiliLive(rawCode: string, bilibiliRoomId: string): Promise<RoomState> {
@@ -1212,9 +1909,9 @@ export class RoomManager {
         return { ok: false, message: `待播队列已满（上限 ${rules.maxQueueSize} 首）` };
       }
 
-      // Video allowed check
-      if (!rules.allowVideoRequests && item.mediaKind === 'video' && item.source === 'bilibili_video') {
-        // Still allow audio extraction from Bilibili video, only block pure video flag
+      // Real enforcement of allowVideoRequests (strictly separated from preferVideoMode)
+      if (!rules.allowVideoRequests && (item.source === 'bilibili_video' || item.mediaKind === 'video')) {
+        return { ok: false, message: '主播已关闭观众点播 B站视频（BV/AV）权限' };
       }
 
       // Blacklist check
@@ -1235,10 +1932,20 @@ export class RoomManager {
       }
 
       // Duplicate check: allow requesting the currently playing song so it replays after finishing,
-      // but still prevent duplicate entries already waiting in the queue
-      const duplicateInQueue = room.state.queue.some(
-        (t) => t.sourceId === item.sourceId && t.source === item.source,
-      );
+      // but still prevent duplicate entries already waiting in the queue.
+      const itemTrackKey =
+        item.source === 'folia'
+          ? item.foliaSongRef || `${item.foliaProvider || item.extraId || ''}:${item.sourceId}`
+          : item.sourceId;
+      const duplicateInQueue = room.state.queue.some((t) => {
+        if (t.source !== item.source) return false;
+        if (t.source === 'folia') {
+          const existingKey =
+            t.foliaSongRef || `${t.foliaProvider || t.extraId || ''}:${t.sourceId}`;
+          return existingKey === itemTrackKey;
+        }
+        return t.sourceId === item.sourceId;
+      });
       if (duplicateInQueue) {
         return { ok: false, message: `《${item.title}》已在待播队列中` };
       }
@@ -1265,10 +1972,16 @@ export class RoomManager {
       }
     }
 
+    if (item.source === 'kugou') {
+      return { ok: false, message: '酷狗音源已下架，请改点其他平台曲目' };
+    }
+
     const track: MediaTrack = {
       id: crypto.randomUUID(),
       sourceId: item.sourceId,
       extraId: item.extraId,
+      foliaSongRef: item.foliaSongRef,
+      foliaProvider: item.foliaProvider || (item.source === 'folia' ? item.extraId : undefined),
       bvid: item.bvid,
       cid: item.cid,
       source: item.source,
@@ -1285,10 +1998,11 @@ export class RoomManager {
       addedAt: Date.now(),
       directUrl: item.directUrl,
       embedUrl: item.embedUrl,
+      versionTag: item.versionTag,
+      alternateCandidates: item.alternateCandidates,
     };
 
     if (track.pinned) {
-      // Insert after existing pinned tracks
       let insertIdx = 0;
       while (insertIdx < room.state.queue.length && room.state.queue[insertIdx].pinned) {
         insertIdx++;
@@ -1304,11 +2018,13 @@ export class RoomManager {
     const isSameAsPlaying = Boolean(
       current &&
         !current.isIdleTrack &&
-        current.sourceId === track.sourceId &&
-        current.source === track.source,
+        current.source === track.source &&
+        (track.source === 'folia'
+          ? (current.foliaSongRef || `${current.foliaProvider || current.extraId || ''}:${current.sourceId}`) ===
+            (track.foliaSongRef || `${track.foliaProvider || track.extraId || ''}:${track.sourceId}`)
+          : current.sourceId === track.sourceId),
     );
 
-    // Auto-start if nothing is playing or an idle track is playing
     if (!current || current.isIdleTrack) {
       await this.playNext(rawCode);
     } else {
@@ -1328,23 +2044,72 @@ export class RoomManager {
     };
   }
 
-  async playNext(rawCode: string): Promise<RoomState> {
+  private recordFailedTrack(
+    room: ActiveRoom,
+    track: MediaTrack,
+    engine: 'local' | 'folia',
+    reason: string,
+    errorCode?: string,
+  ): void {
+    const rec: FailedTrackRecord = {
+      id: `fail-${crypto.randomUUID()}`,
+      trackId: track.id,
+      title: track.title,
+      artist: track.artist,
+      source: track.source,
+      sourceId: track.sourceId,
+      requesterName: track.requesterName,
+      engine,
+      reason,
+      errorCode,
+      timestamp: Date.now(),
+      track: { ...track },
+    };
+    room.state.failedTracks = [rec, ...room.state.failedTracks].slice(0, 30);
+    this.pushDanmakuEvent(room, {
+      id: `sys-${crypto.randomUUID()}`,
+      type: 'system',
+      username: engine === 'folia' ? 'Folia 舞台' : '播控引擎',
+      content: `《${track.title}》播放失败：${reason}`,
+      timestamp: Date.now(),
+    });
+  }
+
+  async playNext(
+    rawCode: string,
+    options?: { skipBudget?: number; isAutoSkip?: boolean },
+  ): Promise<RoomState> {
     const room = this.getOrCreateRoom(rawCode);
 
-    if (room.state.playback.currentTrack && !room.state.playback.currentTrack.isIdleTrack) {
+    if (
+      !options?.isAutoSkip &&
+      room.state.playback.currentTrack &&
+      !room.state.playback.currentTrack.isIdleTrack
+    ) {
       room.state.history = [room.state.playback.currentTrack, ...room.state.history].slice(0, 40);
     }
+
+    const totalAvailable =
+      room.state.queue.length +
+      (room.state.rules.idleAutoPlay ? room.state.idlePlaylist.length : 0);
+    const skipBudget =
+      typeof options?.skipBudget === 'number'
+        ? options.skipBudget
+        : Math.max(0, totalAvailable - 1);
 
     let nextTrack = room.state.queue.shift() || null;
 
     if (!nextTrack && room.state.rules.idleAutoPlay && room.state.idlePlaylist.length > 0) {
-      // Rotate idle playlist
       const nextIdle = room.state.idlePlaylist.shift()!;
       room.state.idlePlaylist.push(nextIdle);
-      nextTrack = { ...nextIdle, id: `idle-${Date.now()}`, isIdleTrack: true };
+      nextTrack = { ...nextIdle, id: `idle-${Date.now()}-${Math.floor(Math.random() * 1000)}`, isIdleTrack: true };
     }
 
     if (!nextTrack) {
+      room.activationSeq += 1;
+      room.handledErrorTrackId = null;
+      room.triedFailoverKeys.clear();
+      room.foliaMonitor.clearManagedTrack();
       room.state.playback = {
         ...room.state.playback,
         currentTrack: null,
@@ -1354,13 +2119,21 @@ export class RoomManager {
         resolvedStreamUrl: undefined,
         resolvedEmbedUrl: undefined,
         streamWarning: undefined,
+        playbackEngine: room.state.foliaBridge.takeoverMode ? 'folia' : 'local',
+        externalPlaybackStarted: undefined,
+        playbackError: undefined,
+        foliaPlayerState: undefined,
+        foliaPlaybackContext: undefined,
+        foliaSampledAtMs: undefined,
+        foliaDurationSec: undefined,
+        foliaControlCapabilities: undefined,
       };
       this.schedulePersist();
       this.broadcastRoomState(room);
       return room.state;
     }
 
-    await this.activateTrack(room, nextTrack);
+    await this.activateTrack(room, nextTrack, skipBudget);
     return room.state;
   }
 
@@ -1372,57 +2145,552 @@ export class RoomManager {
     if (room.state.playback.currentTrack && !room.state.playback.currentTrack.isIdleTrack) {
       room.state.history = [room.state.playback.currentTrack, ...room.state.history].slice(0, 40);
     }
-    await this.activateTrack(room, picked);
+    const skipBudget =
+      room.state.queue.length +
+      (room.state.rules.idleAutoPlay ? room.state.idlePlaylist.length : 0);
+    await this.activateTrack(room, picked, skipBudget);
     return room.state;
   }
 
-  private async activateTrack(room: ActiveRoom, track: MediaTrack): Promise<void> {
-    const authCtx = this.getProviderAuthContext(room.state.roomCode);
-    const resolved = await resolveTrackPlayback(
-      track,
-      room.state.playback.preferVideoMode,
-      room.state.rules.autoVipFallback,
-      authCtx,
-    );
+  async retryCurrentTrack(rawCode: string): Promise<RoomState> {
+    const room = this.getOrCreateRoom(rawCode);
+    const current = room.state.playback.currentTrack;
+    if (!current) return room.state;
+    await this.activateTrack(room, current, 0);
+    return room.state;
+  }
 
-    if (resolved.fallbackBvid) {
-      track.isVipFallback = true;
-      track.bvid = resolved.fallbackBvid;
-      track.fallbackNote = `自动匹配 B站 ${resolved.fallbackBvid}`;
+  async retryFailedTrack(rawCode: string, recordId: string): Promise<RoomState> {
+    const room = this.getOrCreateRoom(rawCode);
+    const idx = room.state.failedTracks.findIndex((r) => r.id === recordId);
+    if (idx === -1) return room.state;
+    const [rec] = room.state.failedTracks.splice(idx, 1);
+    const retryTrack: MediaTrack = {
+      ...rec.track,
+      id: crypto.randomUUID(),
+      addedAt: Date.now(),
+    };
+    await this.activateTrack(room, retryTrack, 0);
+    return room.state;
+  }
+
+  clearFailedTracks(rawCode: string): RoomState {
+    const room = this.getOrCreateRoom(rawCode);
+    room.state.failedTracks = [];
+    this.broadcastRoomState(room);
+    return room.state;
+  }
+
+  rematchTrack(
+    rawCode: string,
+    listType: 'queue' | 'idle',
+    trackId: string,
+    replacement: SearchResultItem,
+  ): RoomState {
+    const room = this.getOrCreateRoom(rawCode);
+    const list = listType === 'idle' ? room.state.idlePlaylist : room.state.queue;
+    const idx = list.findIndex((t) => t.id === trackId);
+    if (idx === -1) {
+      throw new Error('未找到需要重新匹配的曲目');
     }
+    if (replacement.source === 'kugou') {
+      throw new Error('酷狗音源已下架，请选择其他平台曲目');
+    }
+    const existing = list[idx];
+    list[idx] = {
+      ...existing,
+      sourceId: replacement.sourceId,
+      extraId: replacement.extraId,
+      foliaSongRef: replacement.foliaSongRef,
+      foliaProvider:
+        replacement.foliaProvider || (replacement.source === 'folia' ? replacement.extraId : undefined),
+      bvid: replacement.bvid,
+      cid: replacement.cid,
+      source: replacement.source,
+      mediaKind: replacement.mediaKind,
+      title: replacement.title,
+      artist: replacement.artist,
+      album: replacement.album,
+      coverUrl: replacement.coverUrl || existing.coverUrl,
+      durationSec: replacement.durationSec || existing.durationSec,
+      directUrl: replacement.directUrl,
+      embedUrl: replacement.embedUrl,
+      versionTag: replacement.versionTag,
+      alternateCandidates: replacement.alternateCandidates,
+      retiredSource: false,
+      matchedFoliaSongRef: undefined,
+      matchedFoliaProvider: undefined,
+      matchedFoliaTitle: undefined,
+    };
+    if (listType === 'idle') {
+      room.idleCustomized = true;
+    }
+    this.flushPersist();
+    this.broadcastRoomState(room);
+    return room.state;
+  }
 
-    // Optional Folia Stage dual-screen lyrics/playback mirror for non-Folia sources
-    if (
-      room.state.foliaBridge.enabled &&
-      room.state.foliaBridge.syncPlaybackToFolia &&
-      track.source !== 'folia'
-    ) {
-      void triggerFoliaStagePlay(
+  private async activateTrack(
+    room: ActiveRoom,
+    track: MediaTrack,
+    skipBudget = 0,
+  ): Promise<void> {
+    const gen = ++room.activationSeq;
+    room.handledErrorTrackId = null;
+    room.triedFailoverKeys = new Set([`${track.source}:${track.sourceId}`]);
+    room.foliaMonitor.clearManagedTrack();
+
+    // =====================================================
+    // MODE 1: Folia Takeover Mode (Strict Single-Output)
+    // =====================================================
+    if (room.state.foliaBridge.takeoverMode) {
+      // NEVER resolve local audio/video or Bilibili fallback while Folia is taking over!
+      if (!room.state.foliaBridge.enabled) {
+        const errMsg = 'Folia 舞台连接未开启，已保留当前曲目与队列，请在「Folia 舞台」中开启连接。';
+        room.state.playback = {
+          ...room.state.playback,
+          currentTrack: track,
+          isPlaying: false,
+          positionSec: 0,
+          updatedAt: Date.now(),
+          resolvedStreamUrl: undefined,
+          resolvedMediaKind: 'audio',
+          resolvedEmbedUrl: undefined,
+          playbackEngine: 'folia',
+          externalPlaybackStarted: false,
+          playbackError: errMsg,
+          streamWarning: errMsg,
+          foliaPlayerState: 'IDLE',
+        };
+        this.schedulePersist();
+        this.broadcastRoomState(room);
+        return;
+      }
+
+      const pushed = await triggerFoliaStagePlay(
         track,
         room.state.foliaBridge.baseUrl,
         room.secrets.foliaToken,
-      )
-        .then((syncRes) => {
-          room.state.foliaBridge.connected = syncRes.ok;
-          room.state.foliaBridge.statusMessage = syncRes.message;
-        })
-        .catch(() => {});
+      );
+      if (room.activationSeq !== gen) return;
+
+      if (pushed.ok) {
+        const canonicalRef =
+          pushed.songRef ||
+          (() => {
+            try {
+              return buildFoliaSongRef(track);
+            } catch {
+              return track.sourceId;
+            }
+          })();
+
+        // Preserve original source/title/requester; store matched Folia metadata separately
+        if (track.source === 'folia') {
+          track.foliaSongRef = canonicalRef;
+          if (pushed.provider) track.foliaProvider = pushed.provider;
+        } else {
+          track.matchedFoliaSongRef = canonicalRef;
+          track.matchedFoliaProvider = pushed.provider;
+          track.matchedFoliaTitle = pushed.matchedTitle;
+        }
+
+        const statusRes = await getFoliaPlayerStatus(
+          room.state.foliaBridge.baseUrl,
+          room.secrets.foliaToken,
+        );
+        if (room.activationSeq !== gen) return;
+
+        const snap = statusRes.ok ? statusRes.snapshot ?? null : null;
+        const durationSec =
+          snap && snap.durationMs > 0
+            ? Math.round(snap.durationMs / 1000)
+            : track.durationSec || 0;
+        if (durationSec > 0 && track.durationSec <= 0) {
+          track.durationSec = durationSec;
+        }
+        const positionSec = snap ? Math.max(0, Math.floor(snap.positionMs / 1000)) : 0;
+        const confirmedPlaying = snap ? snap.playerState !== 'PAUSED' : true;
+        const foliaState = snap?.playerState === 'PAUSED' ? 'PAUSED' : 'PLAYING';
+
+        room.state.foliaBridge = {
+          ...room.state.foliaBridge,
+          connected: true,
+          connectionState: 'connected',
+          lastErrorCode: undefined,
+          currentFoliaTitle: `${track.title}${track.artist ? ` - ${track.artist}` : ''}`,
+          currentPositionSec: positionSec,
+          currentDurationSec: durationSec,
+          playerState: foliaState,
+          playbackContext: snap?.playbackContext,
+          controlCapabilities: snap?.controlCapabilities,
+          statusMessage: `Folia 正在播放：${track.title}`,
+          lastCheckedAt: Date.now(),
+        };
+
+        room.state.playback = {
+          ...room.state.playback,
+          currentTrack: track,
+          isPlaying: confirmedPlaying,
+          positionSec,
+          updatedAt: Date.now(),
+          resolvedStreamUrl: undefined,
+          resolvedMediaKind: 'audio',
+          resolvedEmbedUrl: undefined,
+          streamWarning: undefined,
+          playbackEngine: 'folia',
+          externalPlaybackStarted: true,
+          playbackError: undefined,
+          foliaPlayerState: foliaState,
+          foliaPlaybackContext: snap?.playbackContext,
+          foliaSampledAtMs: snap?.sampledAtMs ?? Date.now(),
+          foliaDurationSec: durationSec,
+          foliaControlCapabilities: snap?.controlCapabilities,
+        };
+
+        room.foliaMonitor.setManagedTrack({
+          trackId: track.id,
+          songRef: canonicalRef,
+          title: track.title,
+          durationSec,
+          initialSnapshot: snap,
+        });
+
+        this.schedulePersist();
+        this.broadcastRoomState(room);
+        return;
+      }
+
+      // Folia playback failed — distinguish Global Outage vs Single-Track Failure (Strategy A)
+      const isGlobalOutage =
+        pushed.errorKind === 'auth' ||
+        pushed.errorKind === 'network' ||
+        pushed.errorKind === 'timeout' ||
+        pushed.errorCode === 'UNAUTHORIZED' ||
+        pushed.errorCode === 'STAGE_API_NOT_READY' ||
+        pushed.errorCode === 'INVALID_BASE_URL';
+
+      if (isGlobalOutage) {
+        if (pushed.errorKind === 'auth' || pushed.errorCode === 'UNAUTHORIZED') {
+          room.state.foliaBridge.connected = false;
+          room.state.foliaBridge.connectionState = 'auth_failed';
+        } else {
+          room.state.foliaBridge.connected = false;
+          room.state.foliaBridge.connectionState = 'unavailable';
+        }
+        room.state.foliaBridge.lastErrorCode = pushed.errorCode;
+        room.state.foliaBridge.statusMessage = pushed.message;
+
+        // Global outage: preserve currentTrack AND entire queue, do NOT auto-skip, do NOT fallback to local!
+        room.state.playback = {
+          ...room.state.playback,
+          currentTrack: track,
+          isPlaying: false,
+          positionSec: 0,
+          updatedAt: Date.now(),
+          resolvedStreamUrl: undefined,
+          resolvedMediaKind: 'audio',
+          resolvedEmbedUrl: undefined,
+          streamWarning: pushed.message,
+          playbackEngine: 'folia',
+          externalPlaybackStarted: false,
+          playbackError: pushed.message,
+          foliaPlayerState: 'IDLE',
+          foliaSampledAtMs: undefined,
+          foliaDurationSec: track.durationSec || 0,
+        };
+        this.schedulePersist();
+        this.broadcastRoomState(room);
+        return;
+      }
+
+      // Single-track failure (unmatched, unsupported, retired, HTTP 400):
+      // 1. Record in failedTracks (allow manual retry)
+      // 2. NEVER fallback to local output
+      // 3. Auto-skip ONCE to next track if remaining budget & tracks exist; stop cleanly if none left
+      this.recordFailedTrack(room, track, 'folia', pushed.message, pushed.errorCode);
+      room.state.foliaBridge.lastErrorCode = pushed.errorCode;
+      room.state.foliaBridge.statusMessage = `《${track.title}》无法在 Folia 播放：${pushed.message}`;
+
+      const hasMoreCandidates =
+        room.state.queue.length > 0 ||
+        (room.state.rules.idleAutoPlay && room.state.idlePlaylist.length > 0);
+
+      if (skipBudget > 0 && hasMoreCandidates) {
+        await this.playNext(room.state.roomCode, {
+          skipBudget: skipBudget - 1,
+          isAutoSkip: true,
+        });
+        return;
+      }
+
+      const stopMsg = `${pushed.message}（无可继续自动跳过的曲目，已停止，可在失败记录中手动重试）`;
+      room.state.playback = {
+        ...room.state.playback,
+        currentTrack: track,
+        isPlaying: false,
+        positionSec: 0,
+        updatedAt: Date.now(),
+        resolvedStreamUrl: undefined,
+        resolvedMediaKind: 'audio',
+        resolvedEmbedUrl: undefined,
+        streamWarning: stopMsg,
+        playbackEngine: 'folia',
+        externalPlaybackStarted: false,
+        playbackError: stopMsg,
+        foliaPlayerState: 'IDLE',
+        foliaSampledAtMs: undefined,
+        foliaDurationSec: track.durationSec || 0,
+      };
+      this.schedulePersist();
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    // =====================================================
+    // MODE 2: Local Playback Mode (Strict Single-Output)
+    // =====================================================
+    if (track.source === 'folia') {
+      const msg =
+        '该曲目为 Folia 专属曲目，当前处于「本地播放模式」，请前往「Folia 舞台」开启「由 Folia 接管播放」后再试。';
+      this.recordFailedTrack(room, track, 'local', msg, 'FOLIA_TAKEOVER_REQUIRED');
+      room.state.playback = {
+        ...room.state.playback,
+        currentTrack: track,
+        isPlaying: false,
+        positionSec: 0,
+        updatedAt: Date.now(),
+        resolvedStreamUrl: undefined,
+        resolvedMediaKind: 'audio',
+        resolvedEmbedUrl: undefined,
+        playbackEngine: 'local',
+        externalPlaybackStarted: undefined,
+        playbackError: msg,
+        streamWarning: msg,
+      };
+      this.schedulePersist();
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    if (track.source === 'kugou') {
+      track.retiredSource = true;
+      const msg = '音源已下架，可重新匹配';
+      this.recordFailedTrack(room, track, 'local', msg, 'RETIRED_SOURCE');
+      const hasMoreCandidates =
+        room.state.queue.length > 0 ||
+        (room.state.rules.idleAutoPlay && room.state.idlePlaylist.length > 0);
+      if (room.state.rules.localPlaybackPolicy.skipWhenAllFailed && skipBudget > 0 && hasMoreCandidates) {
+        await this.playNext(room.state.roomCode, {
+          skipBudget: skipBudget - 1,
+          isAutoSkip: true,
+        });
+        return;
+      }
+      room.state.playback = {
+        ...room.state.playback,
+        currentTrack: track,
+        isPlaying: false,
+        positionSec: 0,
+        updatedAt: Date.now(),
+        resolvedStreamUrl: undefined,
+        resolvedMediaKind: 'audio',
+        resolvedEmbedUrl: undefined,
+        playbackEngine: 'local',
+        externalPlaybackStarted: undefined,
+        playbackError: msg,
+        streamWarning: msg,
+      };
+      this.schedulePersist();
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    const authCtx = this.getProviderAuthContext(room.state.roomCode);
+    const rules = room.state.rules;
+    const resolved = await resolveLocalTrackWithPolicy(track, authCtx, {
+      preferVideoMode: room.state.playback.preferVideoMode,
+      bilibiliMode: rules.bilibiliSourceMode,
+      enabledLocalSources: rules.enabledLocalSources,
+      sourcePriority: rules.sourcePriority,
+      policy: rules.localPlaybackPolicy,
+    });
+
+    if (room.activationSeq !== gen) return;
+
+    if (resolved.failoverSource && resolved.failoverSourceId) {
+      room.triedFailoverKeys.add(`${resolved.failoverSource}:${resolved.failoverSourceId}`);
+    }
+    if (resolved.fallbackBvid) {
+      track.isVipFallback = true;
+      track.bvid = resolved.fallbackBvid;
+      track.fallbackNote = resolved.failoverNote || `自动换源至 B站 ${resolved.fallbackBvid}`;
+    } else if (resolved.failoverNote) {
+      track.fallbackNote = resolved.failoverNote;
+    }
+
+    if (resolved.streamUrl || resolved.embedUrl) {
+      room.state.playback = {
+        ...room.state.playback,
+        currentTrack: track,
+        isPlaying: true,
+        positionSec: 0,
+        updatedAt: Date.now(),
+        resolvedStreamUrl: resolved.streamUrl,
+        resolvedMediaKind: resolved.mediaKind,
+        resolvedEmbedUrl: resolved.embedUrl,
+        streamWarning: resolved.warning,
+        playbackEngine: 'local',
+        externalPlaybackStarted: undefined,
+        playbackError: undefined,
+        foliaPlayerState: undefined,
+        foliaPlaybackContext: undefined,
+        foliaSampledAtMs: undefined,
+        foliaDurationSec: undefined,
+        foliaControlCapabilities: undefined,
+      };
+      this.schedulePersist();
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    // All local candidates failed
+    const failReason = resolved.playbackError || resolved.warning || '当前曲目及备用音源均不可播放';
+    this.recordFailedTrack(room, track, 'local', failReason);
+
+    const hasMoreCandidates =
+      room.state.queue.length > 0 ||
+      (room.state.rules.idleAutoPlay && room.state.idlePlaylist.length > 0);
+
+    if (rules.localPlaybackPolicy.skipWhenAllFailed && skipBudget > 0 && hasMoreCandidates) {
+      await this.playNext(room.state.roomCode, {
+        skipBudget: skipBudget - 1,
+        isAutoSkip: true,
+      });
+      return;
     }
 
     room.state.playback = {
       ...room.state.playback,
       currentTrack: track,
-      isPlaying: true,
+      isPlaying: false,
       positionSec: 0,
       updatedAt: Date.now(),
-      resolvedStreamUrl: resolved.streamUrl,
-      resolvedMediaKind: resolved.mediaKind,
-      resolvedEmbedUrl: resolved.embedUrl,
-      streamWarning: resolved.warning,
+      resolvedStreamUrl: undefined,
+      resolvedMediaKind: track.mediaKind,
+      resolvedEmbedUrl: undefined,
+      streamWarning: failReason,
+      playbackEngine: 'local',
+      externalPlaybackStarted: undefined,
+      playbackError: failReason,
+      foliaPlayerState: undefined,
+      foliaPlaybackContext: undefined,
+      foliaSampledAtMs: undefined,
+      foliaDurationSec: undefined,
+      foliaControlCapabilities: undefined,
     };
-
     this.schedulePersist();
     this.broadcastRoomState(room);
+  }
+
+  /**
+   * Unified single-shot handler for local HTMLAudio/HTMLVideo runtime playback errors.
+   * Guarded by handledErrorTrackId & activationSeq so it never causes duplicate failover or infinite loops,
+   * and strictly ignored while Folia takeover mode is active.
+   */
+  async reportLocalPlaybackError(
+    rawCode: string,
+    trackId: string,
+    detail?: string,
+  ): Promise<{ ok: boolean; recovered: boolean; skipped: boolean; state: RoomState }> {
+    const room = this.getOrCreateRoom(rawCode);
+    const current = room.state.playback.currentTrack;
+
+    if (
+      room.state.foliaBridge.takeoverMode ||
+      room.state.playback.playbackEngine === 'folia' ||
+      !current ||
+      current.id !== trackId
+    ) {
+      return { ok: false, recovered: false, skipped: false, state: room.state };
+    }
+
+    if (room.handledErrorTrackId === trackId) {
+      return { ok: true, recovered: false, skipped: false, state: room.state };
+    }
+    room.handledErrorTrackId = trackId;
+    const gen = room.activationSeq;
+
+    const rules = room.state.rules;
+    if (rules.localPlaybackPolicy.enableFailover) {
+      const authCtx = this.getProviderAuthContext(room.state.roomCode);
+      const failover = await resolveLocalTrackWithPolicy(current, authCtx, {
+        preferVideoMode: room.state.playback.preferVideoMode,
+        bilibiliMode: rules.bilibiliSourceMode,
+        enabledLocalSources: rules.enabledLocalSources,
+        sourcePriority: rules.sourcePriority,
+        policy: rules.localPlaybackPolicy,
+        excludeKeys: room.triedFailoverKeys,
+      });
+
+      if (room.activationSeq !== gen) {
+        return { ok: false, recovered: false, skipped: false, state: room.state };
+      }
+
+      if (failover.streamUrl || failover.embedUrl) {
+        if (failover.failoverSource && failover.failoverSourceId) {
+          room.triedFailoverKeys.add(`${failover.failoverSource}:${failover.failoverSourceId}`);
+        }
+        if (failover.fallbackBvid) {
+          current.isVipFallback = true;
+          current.bvid = failover.fallbackBvid;
+        }
+        if (failover.failoverNote) {
+          current.fallbackNote = failover.failoverNote;
+        }
+        // Allow one more error guard if the newly switched stream itself fails later
+        room.handledErrorTrackId = null;
+        room.state.playback = {
+          ...room.state.playback,
+          currentTrack: current,
+          isPlaying: true,
+          positionSec: 0,
+          updatedAt: Date.now(),
+          resolvedStreamUrl: failover.streamUrl,
+          resolvedMediaKind: failover.mediaKind,
+          resolvedEmbedUrl: failover.embedUrl,
+          streamWarning: failover.warning || '原播放流加载异常，已自动换源播放',
+          playbackError: undefined,
+        };
+        this.schedulePersist();
+        this.broadcastRoomState(room);
+        return { ok: true, recovered: true, skipped: false, state: room.state };
+      }
+    }
+
+    const reason = detail || '浏览器音频/视频流加载失败，且无可用备用音源';
+    this.recordFailedTrack(room, current, 'local', reason);
+
+    const hasMoreCandidates =
+      room.state.queue.length > 0 ||
+      (rules.idleAutoPlay && room.state.idlePlaylist.length > 0);
+    if (rules.localPlaybackPolicy.skipWhenAllFailed && hasMoreCandidates) {
+      const nextState = await this.playNext(room.state.roomCode);
+      return { ok: true, recovered: false, skipped: true, state: nextState };
+    }
+
+    room.state.playback = {
+      ...room.state.playback,
+      isPlaying: false,
+      resolvedStreamUrl: undefined,
+      resolvedEmbedUrl: undefined,
+      playbackError: reason,
+      streamWarning: reason,
+      updatedAt: Date.now(),
+    };
+    this.schedulePersist();
+    this.broadcastRoomState(room);
+    return { ok: true, recovered: false, skipped: false, state: room.state };
   }
 
   async updatePlayback(
@@ -1434,14 +2702,108 @@ export class RoomManager {
       muted: boolean;
       preferVideoMode: boolean;
     }>,
+    options: { fromUser?: boolean; isProgressHeartbeat?: boolean } = {},
   ): Promise<RoomState> {
     const room = this.getOrCreateRoom(rawCode);
+    const fromUser = options.fromUser !== false;
+    const isProgressHeartbeat = Boolean(options.isProgressHeartbeat);
+
+    const isFoliaEngine =
+      room.state.foliaBridge.takeoverMode || room.state.playback.playbackEngine === 'folia';
+    const currentTrack = room.state.playback.currentTrack;
+
+    // Ignore local progress heartbeats while Folia is driving playback
+    if (isProgressHeartbeat && isFoliaEngine) {
+      return room.state;
+    }
+
+    // If a Folia track failed to start and user hits Play, retry activating it
+    if (
+      fromUser &&
+      isFoliaEngine &&
+      currentTrack &&
+      room.state.playback.externalPlaybackStarted === false &&
+      patch.isPlaying === true
+    ) {
+      await this.activateTrack(room, currentTrack, 0);
+      return room.state;
+    }
+
     const modeChanged =
+      !isFoliaEngine &&
       typeof patch.preferVideoMode === 'boolean' &&
       patch.preferVideoMode !== room.state.playback.preferVideoMode;
     const playStateChanged =
       typeof patch.isPlaying === 'boolean' &&
       patch.isPlaying !== room.state.playback.isPlaying;
+    const explicitUserSeek =
+      fromUser &&
+      !isProgressHeartbeat &&
+      typeof patch.positionSec === 'number' &&
+      Number.isFinite(patch.positionSec);
+
+    // Handle outbound Folia 0.8.4 control commands ONLY in Folia takeover mode on user actions
+    if (fromUser && room.state.foliaBridge.enabled && isFoliaEngine) {
+      const caps =
+        room.state.playback.foliaControlCapabilities || room.state.foliaBridge.controlCapabilities;
+
+      if (playStateChanged && typeof patch.isPlaying === 'boolean') {
+        const action = patch.isPlaying ? 'resume' : 'pause';
+        const ctrlRes = await sendFoliaStageControl(
+          action,
+          room.state.foliaBridge.baseUrl,
+          room.secrets.foliaToken,
+          { capabilities: caps },
+        );
+        if (!ctrlRes.ok) {
+          const errMsg = ctrlRes.message || 'Folia 播控请求失败';
+          room.state.playback = {
+            ...room.state.playback,
+            playbackError: errMsg,
+            streamWarning: errMsg,
+            updatedAt: Date.now(),
+          };
+          if (ctrlRes.errorKind === 'auth') {
+            room.state.foliaBridge.connected = false;
+            room.state.foliaBridge.connectionState = 'auth_failed';
+          }
+          room.state.foliaBridge.lastErrorCode = ctrlRes.errorCode;
+          room.state.foliaBridge.statusMessage = errMsg;
+          this.broadcastRoomState(room);
+          return room.state;
+        }
+        room.state.playback.foliaPlayerState = patch.isPlaying ? 'PLAYING' : 'PAUSED';
+        room.state.playback.foliaSampledAtMs = Date.now();
+        room.state.playback.playbackError = undefined;
+        room.state.playback.streamWarning = undefined;
+      }
+
+      if (explicitUserSeek && typeof patch.positionSec === 'number') {
+        const clampedSec = Math.max(0, patch.positionSec);
+        const ctrlRes = await sendFoliaStageControl(
+          'seek',
+          room.state.foliaBridge.baseUrl,
+          room.secrets.foliaToken,
+          { positionSec: clampedSec, capabilities: caps },
+        );
+        if (!ctrlRes.ok) {
+          const errMsg = ctrlRes.message || 'Folia 进度跳转失败';
+          room.state.playback = {
+            ...room.state.playback,
+            playbackError: errMsg,
+            streamWarning: errMsg,
+            updatedAt: Date.now(),
+          };
+          room.state.foliaBridge.lastErrorCode = ctrlRes.errorCode;
+          room.state.foliaBridge.statusMessage = errMsg;
+          this.broadcastRoomState(room);
+          return room.state;
+        }
+        room.state.playback.foliaSampledAtMs = Date.now();
+        room.state.playback.playbackError = undefined;
+        room.state.playback.streamWarning = undefined;
+      }
+    }
 
     room.state.playback = {
       ...room.state.playback,
@@ -1459,19 +2821,25 @@ export class RoomManager {
       updatedAt: Date.now(),
     };
 
-    // Re-resolve current track if user switched between Audio and Video mode
+    // Re-resolve current track if user switched between Audio and Video mode (local playback only)
     if (modeChanged && room.state.playback.currentTrack) {
       const current = room.state.playback.currentTrack;
-      const resolved = await resolveTrackPlayback(
+      const rules = room.state.rules;
+      const resolved = await resolveLocalTrackWithPolicy(
         current,
-        room.state.playback.preferVideoMode,
-        room.state.rules.autoVipFallback,
         this.getProviderAuthContext(room.state.roomCode),
+        {
+          preferVideoMode: room.state.playback.preferVideoMode,
+          bilibiliMode: rules.bilibiliSourceMode,
+          enabledLocalSources: rules.enabledLocalSources,
+          sourcePriority: rules.sourcePriority,
+          policy: rules.localPlaybackPolicy,
+        },
       );
       if (resolved.fallbackBvid) {
         current.isVipFallback = true;
         current.bvid = resolved.fallbackBvid;
-        current.fallbackNote = `自动匹配 B站 ${resolved.fallbackBvid}`;
+        current.fallbackNote = resolved.failoverNote || `自动匹配 B站 ${resolved.fallbackBvid}`;
       }
       room.state.playback.resolvedStreamUrl = resolved.streamUrl;
       room.state.playback.resolvedMediaKind = resolved.mediaKind;
@@ -1479,73 +2847,8 @@ export class RoomManager {
       room.state.playback.streamWarning = resolved.warning;
     }
 
-    // Mirror play/pause to Folia Stage when active
-    if (
-      playStateChanged &&
-      room.state.foliaBridge.enabled &&
-      (room.state.foliaBridge.syncPlaybackToFolia ||
-        room.state.playback.currentTrack?.source === 'folia')
-    ) {
-      void sendFoliaStageControl(
-        room.state.playback.isPlaying ? 'play' : 'pause',
-        room.state.foliaBridge.baseUrl,
-        room.secrets.foliaToken,
-      ).catch(() => {});
-    }
-
     this.broadcastPlaybackUpdate(room);
     return room.state;
-  }
-
-  async fallbackCurrentTrackToBilibili(
-    rawCode: string,
-    trackId?: string,
-  ): Promise<{ ok: boolean; state: RoomState }> {
-    const room = this.getOrCreateRoom(rawCode);
-    const current = room.state.playback.currentTrack;
-    if (
-      !current ||
-      (trackId && current.id !== trackId) ||
-      !room.state.rules.autoVipFallback ||
-      current.source === 'bilibili_video' ||
-      current.isVipFallback
-    ) {
-      return { ok: false, state: room.state };
-    }
-
-    const authCtx = this.getProviderAuthContext(room.state.roomCode);
-    const fallback = await resolveBilibiliFallbackForTrack(
-      current,
-      room.state.playback.preferVideoMode,
-      authCtx.bilibili,
-      '原音源播放流加载失败',
-    );
-
-    if (!fallback) {
-      return { ok: false, state: room.state };
-    }
-
-    current.isVipFallback = true;
-    if (fallback.fallbackBvid) {
-      current.bvid = fallback.fallbackBvid;
-      current.fallbackNote = `自动匹配 B站 ${fallback.fallbackBvid}`;
-    }
-
-    room.state.playback = {
-      ...room.state.playback,
-      currentTrack: current,
-      isPlaying: true,
-      positionSec: 0,
-      updatedAt: Date.now(),
-      resolvedStreamUrl: fallback.streamUrl,
-      resolvedMediaKind: fallback.mediaKind,
-      resolvedEmbedUrl: fallback.embedUrl,
-      streamWarning: fallback.warning,
-    };
-
-    this.schedulePersist();
-    this.broadcastRoomState(room);
-    return { ok: true, state: room.state };
   }
 
   mutateQueue(
@@ -1582,24 +2885,22 @@ export class RoomManager {
 
   getEnabledSources(rawCode: string): ConfigurableMediaSource[] {
     const room = this.getOrCreateRoom(rawCode);
-    return sanitizeEnabledSources(room.state.rules.enabledSources);
+    return deriveLegacyEnabledSources(
+      room.state.rules.enabledLocalSources,
+      room.state.rules.bilibiliSourceMode,
+    );
   }
 
   updateRules(rawCode: string, patch: Partial<RequestRuleConfig>): RoomState {
     const room = this.getOrCreateRoom(rawCode);
-    const nextPatch: Partial<RequestRuleConfig> = { ...patch };
-    if (nextPatch.enabledSources !== undefined) {
-      nextPatch.enabledSources = sanitizeEnabledSources(nextPatch.enabledSources);
-    }
-    const merged: RequestRuleConfig = { ...room.state.rules, ...nextPatch };
-    merged.enabledSources = sanitizeEnabledSources(merged.enabledSources);
-    if (
-      merged.defaultSource !== 'auto' &&
-      !merged.enabledSources.includes(merged.defaultSource)
-    ) {
-      merged.defaultSource = 'auto';
-    }
-    room.state.rules = merged;
+    const mergedRaw: Partial<RequestRuleConfig> = {
+      ...room.state.rules,
+      ...patch,
+      localPlaybackPolicy: patch.localPlaybackPolicy
+        ? { ...room.state.rules.localPlaybackPolicy, ...patch.localPlaybackPolicy }
+        : room.state.rules.localPlaybackPolicy,
+    };
+    room.state.rules = migrateLegacyRules(mergedRaw);
     this.schedulePersist();
     this.broadcastRoomState(room);
     return room.state;
@@ -1644,12 +2945,15 @@ export class RoomManager {
       id: `idle-${crypto.randomUUID()}`,
       sourceId: item.sourceId,
       extraId: item.extraId,
+      foliaSongRef: item.foliaSongRef,
+      foliaProvider: item.foliaProvider || (item.source === 'folia' ? item.extraId : undefined),
       bvid: item.bvid,
       cid: item.cid,
       source: item.source,
       mediaKind: item.mediaKind,
       title: item.title,
       artist: item.artist,
+      album: item.album,
       coverUrl: item.coverUrl,
       durationSec: item.durationSec,
       requesterName: '空闲歌单',
@@ -1678,7 +2982,17 @@ export class RoomManager {
     const MAX_IDLE_TRACKS = 100;
     const room = this.getOrCreateRoom(rawCode);
     const baseList: MediaTrack[] = mode === 'replace' ? [] : [...room.state.idlePlaylist];
-    const seen = new Set<string>(baseList.map((t) => `${t.source}:${t.sourceId}`));
+    const trackKey = (t: {
+      source: string;
+      sourceId: string;
+      foliaSongRef?: string;
+      foliaProvider?: string;
+      extraId?: string;
+    }) =>
+      t.source === 'folia'
+        ? `folia:${t.foliaSongRef || `${t.foliaProvider || t.extraId || ''}:${t.sourceId}`}`
+        : `${t.source}:${t.sourceId}`;
+    const seen = new Set<string>(baseList.map(trackKey));
 
     let addedCount = 0;
     let skippedDuplicates = 0;
@@ -1688,7 +3002,7 @@ export class RoomManager {
     for (let idx = 0; idx < items.length; idx++) {
       const item = items[idx];
       if (!item?.sourceId || !item?.title) continue;
-      const key = `${item.source}:${item.sourceId}`;
+      const key = trackKey(item);
       if (seen.has(key)) {
         skippedDuplicates += 1;
         continue;
@@ -1702,6 +3016,8 @@ export class RoomManager {
         id: `idle-${crypto.randomUUID()}`,
         sourceId: String(item.sourceId),
         extraId: item.extraId,
+        foliaSongRef: item.foliaSongRef,
+        foliaProvider: item.foliaProvider || (item.source === 'folia' ? item.extraId : undefined),
         bvid: item.bvid,
         cid: item.cid,
         source: item.source,
@@ -1816,6 +3132,8 @@ export class RoomManager {
         id: typeof t.id === 'string' && t.id.trim() ? t.id : `idle-${Date.now()}-${index}`,
         sourceId: String(t.sourceId),
         extraId: typeof t.extraId === 'string' ? t.extraId : undefined,
+        foliaSongRef: typeof t.foliaSongRef === 'string' ? t.foliaSongRef : undefined,
+        foliaProvider: typeof t.foliaProvider === 'string' ? t.foliaProvider : undefined,
         bvid: typeof t.bvid === 'string' ? t.bvid : undefined,
         cid: typeof t.cid === 'number' ? t.cid : undefined,
         source:
@@ -1849,35 +3167,194 @@ export class RoomManager {
 
   exportPortableConfig(rawCode: string): PortableRoomConfig {
     const room = this.getOrCreateRoom(rawCode);
+    // Strictly exclude ALL secrets: cookies, Folia Token, vault keys, passcodes, identity codes
+    const foliaPreferences: PortableFoliaPreferences = {
+      enabled: room.state.foliaBridge.enabled,
+      baseUrl: room.state.foliaBridge.baseUrl,
+      takeoverMode: room.state.foliaBridge.takeoverMode,
+      autoConnectOnStartup: room.state.foliaBridge.autoConnectOnStartup,
+      autoReconnect: room.state.foliaBridge.autoReconnect,
+      allowDanmakuControl: room.state.foliaBridge.allowDanmakuControl,
+    };
     return {
-      schemaVersion: 1,
+      schemaVersion: 2,
       exportedAt: new Date().toISOString(),
       roomName: room.state.roomName,
       bilibiliRoomId: room.state.liveBridge.bilibiliRoomId,
       rules: room.state.rules,
       overlay: room.state.overlay,
       idlePlaylist: room.state.idlePlaylist,
+      foliaPreferences,
+      playbackPreferences: {
+        volume: room.state.playback.volume,
+        preferVideoMode: room.state.playback.preferVideoMode,
+      },
+    };
+  }
+
+  previewPortableConfigImport(cfg: unknown): PortableImportPreview {
+    const warnings: string[] = [];
+    const sectionsToOverwrite: string[] = [];
+
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+      return {
+        valid: false,
+        schemaVersion: 'unknown',
+        sectionsToOverwrite: [],
+        warnings: [],
+        errors: ['配置文件格式无效：根节点必须是 JSON 对象'],
+        idleTrackCount: 0,
+        retiredKugouCount: 0,
+      };
+    }
+
+    const obj = cfg as Partial<PortableRoomConfig> & Record<string, unknown>;
+    const schemaVersion: PortableImportPreview['schemaVersion'] =
+      obj.schemaVersion === 2 ? 2 : obj.schemaVersion === 1 ? 1 : 'unknown';
+
+    if (typeof obj.roomName === 'string' && obj.roomName.trim()) {
+      sectionsToOverwrite.push('直播台名称');
+    }
+    if (typeof obj.bilibiliRoomId === 'string') {
+      sectionsToOverwrite.push('B站直播间号');
+    }
+    if (obj.rules && typeof obj.rules === 'object' && !Array.isArray(obj.rules)) {
+      sectionsToOverwrite.push('弹幕规则与音源优先级');
+      const legacyRules = obj.rules as Partial<RequestRuleConfig>;
+      if (
+        Array.isArray(legacyRules.enabledSources) &&
+        legacyRules.enabledSources.includes('kugou' as ConfigurableMediaSource)
+      ) {
+        warnings.push('旧版配置包含已下架的酷狗音源，导入时将自动剔除酷狗。');
+      }
+      const migrated = migrateLegacyRules(legacyRules);
+      if (migrated.enabledLocalSources.length === 0) {
+        warnings.push('迁移后本地启用音源为空（如旧配置仅启用酷狗或 Folia），导入后不会自动启用其他平台。');
+      }
+    }
+    if (obj.overlay && typeof obj.overlay === 'object' && !Array.isArray(obj.overlay)) {
+      sectionsToOverwrite.push('OBS 透明组件样式与布局');
+    }
+
+    let idleTrackCount = 0;
+    let retiredKugouCount = 0;
+    if (Array.isArray(obj.idlePlaylist)) {
+      sectionsToOverwrite.push(`空闲歌单（${Math.min(100, obj.idlePlaylist.length)} 首）`);
+      idleTrackCount = Math.min(100, obj.idlePlaylist.length);
+      retiredKugouCount = obj.idlePlaylist.filter((t) => t?.source === 'kugou').length;
+      if (retiredKugouCount > 0) {
+        warnings.push(`空闲歌单中包含 ${retiredKugouCount} 首旧酷狗曲目，导入后会保留歌名并标记为「音源已下架，可重新匹配」。`);
+      }
+    }
+
+    if (obj.foliaPreferences && typeof obj.foliaPreferences === 'object') {
+      sectionsToOverwrite.push('Folia 舞台偏好设置（不含 Token）');
+    }
+    if (obj.playbackPreferences && typeof obj.playbackPreferences === 'object') {
+      sectionsToOverwrite.push('本地播放偏好（音量 / 音视频模式）');
+    }
+
+    if (sectionsToOverwrite.length === 0) {
+      return {
+        valid: false,
+        schemaVersion,
+        sectionsToOverwrite: [],
+        warnings,
+        errors: ['未在 JSON 中检测到可导入的 Vespertide 配置项'],
+        idleTrackCount: 0,
+        retiredKugouCount: 0,
+      };
+    }
+
+    if (schemaVersion === 1) {
+      warnings.push('检测到旧版（v1）配置，未包含的新版字段将保持当前本地设置不变，不会被重置。');
+    }
+
+    return {
+      valid: true,
+      schemaVersion,
+      sectionsToOverwrite,
+      warnings,
+      errors: [],
+      idleTrackCount,
+      retiredKugouCount,
     };
   }
 
   importPortableConfig(rawCode: string, cfg: Partial<PortableRoomConfig>): RoomState {
+    const preview = this.previewPortableConfigImport(cfg);
+    if (!preview.valid) {
+      throw new Error(preview.errors[0] || preview.warnings[0] || '无效的配置文件');
+    }
     const room = this.getOrCreateRoom(rawCode);
-    if (cfg.roomName && typeof cfg.roomName === 'string') {
-      room.state.roomName = cfg.roomName.slice(0, 48);
+
+    // Only overwrite sections explicitly present in the imported JSON; missing fields NEVER reset existing preferences
+    if (typeof cfg.roomName === 'string' && cfg.roomName.trim()) {
+      room.state.roomName = cfg.roomName.trim().slice(0, 48);
     }
-    if (cfg.rules && typeof cfg.rules === 'object') {
-      room.state.rules = { ...createDefaultRules(), ...cfg.rules };
+    if (cfg.rules && typeof cfg.rules === 'object' && !Array.isArray(cfg.rules)) {
+      const migrated = migrateLegacyRules(cfg.rules);
+      // Preserve existing v2-only fields if legacy v1 JSON omitted them
+      if (cfg.schemaVersion === 1) {
+        if (!Array.isArray(cfg.rules.sourcePriority)) {
+          migrated.sourcePriority = [...room.state.rules.sourcePriority];
+        }
+        if (typeof cfg.rules.mergeSearchResults !== 'boolean') {
+          migrated.mergeSearchResults = room.state.rules.mergeSearchResults;
+        }
+        if (typeof cfg.rules.preferOriginalVersion !== 'boolean') {
+          migrated.preferOriginalVersion = room.state.rules.preferOriginalVersion;
+        }
+        if (!cfg.rules.localPlaybackPolicy) {
+          migrated.localPlaybackPolicy = {
+            ...room.state.rules.localPlaybackPolicy,
+            enableFailover:
+              typeof cfg.rules.autoVipFallback === 'boolean'
+                ? cfg.rules.autoVipFallback
+                : room.state.rules.localPlaybackPolicy.enableFailover,
+          };
+        }
+      }
+      room.state.rules = migrated;
     }
-    if (cfg.overlay && typeof cfg.overlay === 'object') {
-      room.state.overlay = { ...createDefaultOverlay(), ...cfg.overlay };
+    if (cfg.overlay && typeof cfg.overlay === 'object' && !Array.isArray(cfg.overlay)) {
+      room.state.overlay = { ...room.state.overlay, ...cfg.overlay };
     }
     if (Array.isArray(cfg.idlePlaylist)) {
-      room.state.idlePlaylist = cfg.idlePlaylist.slice(0, 100);
+      room.state.idlePlaylist = cfg.idlePlaylist.slice(0, 100).map(migrateLegacyTrack);
       room.idleCustomized = true;
     }
     if (typeof cfg.bilibiliRoomId === 'string') {
       room.state.liveBridge.bilibiliRoomId = cfg.bilibiliRoomId.replace(/\D/g, '');
     }
+    if (cfg.foliaPreferences && typeof cfg.foliaPreferences === 'object') {
+      const fp = cfg.foliaPreferences;
+      const validUrl = fp.baseUrl ? validateFoliaBaseUrl(fp.baseUrl) : { ok: false, url: undefined };
+      room.state.foliaBridge = {
+        ...room.state.foliaBridge,
+        ...(typeof fp.enabled === 'boolean' ? { enabled: fp.enabled } : {}),
+        ...(validUrl.ok && validUrl.url ? { baseUrl: validUrl.url } : {}),
+        ...(typeof fp.takeoverMode === 'boolean'
+          ? { takeoverMode: Boolean((typeof fp.enabled === 'boolean' ? fp.enabled : room.state.foliaBridge.enabled) && fp.takeoverMode) }
+          : {}),
+        ...(typeof fp.autoConnectOnStartup === 'boolean'
+          ? { autoConnectOnStartup: fp.autoConnectOnStartup }
+          : {}),
+        ...(typeof fp.autoReconnect === 'boolean' ? { autoReconnect: fp.autoReconnect } : {}),
+        ...(typeof fp.allowDanmakuControl === 'boolean'
+          ? { allowDanmakuControl: fp.allowDanmakuControl }
+          : {}),
+      };
+    }
+    if (cfg.playbackPreferences && typeof cfg.playbackPreferences === 'object') {
+      if (typeof cfg.playbackPreferences.volume === 'number' && Number.isFinite(cfg.playbackPreferences.volume)) {
+        room.state.playback.volume = Math.min(1, Math.max(0, cfg.playbackPreferences.volume));
+      }
+      if (typeof cfg.playbackPreferences.preferVideoMode === 'boolean') {
+        room.state.playback.preferVideoMode = cfg.playbackPreferences.preferVideoMode;
+      }
+    }
+
     this.flushPersist();
     this.broadcastRoomState(room);
     return room.state;
@@ -1922,10 +3399,26 @@ export class RoomManager {
     const rules = room.state.rules;
     const prefix = rules.commandPrefix.trim() || '点歌';
 
-    // 1. Song Request command: 点歌 [网易云|QQ|酷狗|B站|Folia] <关键词/BV号/链接>
+    // 1. Song Request command: 点歌 [网易云|QQ|B站|Folia] <关键词/BV号/链接>
     if (content.startsWith(prefix)) {
       let query = content.slice(prefix.length).trim();
-      let preferredSource = rules.defaultSource;
+      let preferredSource: SearchSourceFilter = rules.defaultSource;
+
+      if (/^(酷狗音乐|酷狗|kugou|kg)\s*/i.test(query)) {
+        const note = '酷狗音源已下架，请直接发送歌名或指定网易云 / QQ音乐 / B站';
+        this.pushDanmakuEvent(room, {
+          id: `dm-${crypto.randomUUID()}`,
+          type: 'command',
+          username,
+          uid,
+          guardLevel,
+          content,
+          resultNote: note,
+          accepted: false,
+          timestamp: Date.now(),
+        });
+        return { handled: true, resultNote: note };
+      }
 
       if (query.startsWith('网易云') || query.toLowerCase().startsWith('wy')) {
         preferredSource = 'netease';
@@ -1933,19 +3426,16 @@ export class RoomManager {
       } else if (/^(qq音乐|qq)\s*/i.test(query)) {
         preferredSource = 'qqmusic';
         query = query.replace(/^(qq音乐|qq)/i, '').trim();
-      } else if (/^(酷狗音乐|酷狗|kugou|kg)\s*/i.test(query)) {
-        preferredSource = 'kugou';
-        query = query.replace(/^(酷狗音乐|酷狗|kugou|kg)/i, '').trim();
       } else if (/^folia\s*/i.test(query)) {
         preferredSource = 'folia';
         query = query.replace(/^folia/i, '').trim();
       } else if (query.startsWith('B站') || query.startsWith('b站') || query.toLowerCase().startsWith('bili')) {
-        preferredSource = 'bilibili_video';
+        preferredSource = 'bilibili';
         query = query.replace(/^(B站|b站|bili)/i, '').trim();
       }
 
       if (!query) {
-        const note = `用法：${prefix} 歌名 / BV号 / QQ或网易云链接`;
+        const note = `用法：${prefix} 歌名 / BV号 / 网易云或QQ音乐链接`;
         this.pushDanmakuEvent(room, {
           id: `dm-${crypto.randomUUID()}`,
           type: 'command',
@@ -1961,28 +3451,46 @@ export class RoomManager {
       }
 
       const authCtx = this.getProviderAuthContext(room.state.roomCode);
-      const enabledSources = sanitizeEnabledSources(rules.enabledSources);
-      let results = await parseDirectInputOrSearch(query, preferredSource, authCtx, enabledSources);
-      let fellBackToBiliSearch = false;
+      let results: SearchResultItem[] = [];
+      let searchErrorNote = '';
+      try {
+        results = await searchAndRankTracks(query, authCtx, {
+          preferredSource,
+          enabledLocalSources: rules.enabledLocalSources,
+          sourcePriority: rules.sourcePriority,
+          bilibiliMode: rules.bilibiliSourceMode,
+          mergeResults: rules.mergeSearchResults,
+          preferOriginal: rules.preferOriginalVersion,
+          limit: 6,
+        });
+      } catch (err) {
+        searchErrorNote = err instanceof Error ? err.message : '音源检索失败';
+      }
 
+      // If auto search returned nothing because local sources are empty, and Folia takeover is active, try Folia catalog cleanly
       if (
         results.length === 0 &&
-        rules.autoVipFallback &&
-        preferredSource !== 'bilibili_video' &&
-        preferredSource !== 'bilibili_audio' &&
-        preferredSource !== 'auto'
+        !searchErrorNote &&
+        preferredSource === 'auto' &&
+        rules.enabledLocalSources.length === 0 &&
+        room.state.foliaBridge.enabled &&
+        room.state.foliaBridge.takeoverMode
       ) {
-        const biliResults = await parseDirectInputOrSearch(query, 'bilibili_video', authCtx, [
-          'bilibili_video',
-        ]);
-        if (biliResults.length > 0) {
-          results = biliResults;
-          fellBackToBiliSearch = true;
+        try {
+          results = await searchAndRankTracks(query, authCtx, {
+            preferredSource: 'folia',
+            enabledLocalSources: rules.enabledLocalSources,
+            sourcePriority: rules.sourcePriority,
+            bilibiliMode: rules.bilibiliSourceMode,
+            limit: 6,
+          });
+        } catch (err) {
+          searchErrorNote = err instanceof Error ? err.message : 'Folia 曲库搜索失败';
         }
       }
 
       if (results.length === 0) {
-        const note = `未搜索到「${query}」相关音源`;
+        const note = searchErrorNote || `未搜索到「${query}」相关音源`;
         this.pushDanmakuEvent(room, {
           id: `dm-${crypto.randomUUID()}`,
           type: 'command',
@@ -2003,11 +3511,6 @@ export class RoomManager {
         guardLevel,
       });
 
-      const finalResultNote =
-        fellBackToBiliSearch && enqueueRes.ok
-          ? `原音源未命中，已自动切换B站音源：${enqueueRes.message}`
-          : enqueueRes.message;
-
       this.pushDanmakuEvent(room, {
         id: `dm-${crypto.randomUUID()}`,
         type: 'command',
@@ -2015,15 +3518,31 @@ export class RoomManager {
         uid,
         guardLevel,
         content,
-        resultNote: finalResultNote,
+        resultNote: enqueueRes.message,
         accepted: enqueueRes.ok,
         timestamp: Date.now(),
       });
-      return { handled: true, resultNote: finalResultNote };
+      return { handled: true, resultNote: enqueueRes.message };
     }
 
     // 2. Skip command (切歌)
     if (content === rules.skipCommand.trim()) {
+      if (room.state.foliaBridge.takeoverMode && !room.state.foliaBridge.allowDanmakuControl) {
+        const note = '主播已关闭 Folia 接管模式下的弹幕切歌权限';
+        this.pushDanmakuEvent(room, {
+          id: `dm-${crypto.randomUUID()}`,
+          type: 'command',
+          username,
+          uid,
+          guardLevel,
+          content,
+          resultNote: note,
+          accepted: false,
+          timestamp: Date.now(),
+        });
+        return { handled: true, resultNote: note };
+      }
+
       const current = room.state.playback.currentTrack;
       const isRequester =
         current && ((uid && current.requesterUid === uid) || current.requesterName === username);

@@ -7,6 +7,10 @@ export type MediaSource =
   | 'folia'
   | 'direct';
 
+export type LocalPlatformSource = 'netease' | 'qqmusic' | 'bilibili';
+
+export type BilibiliSourceMode = 'aggregate_and_fallback' | 'fallback_only' | 'disabled';
+
 export type ConfigurableMediaSource =
   | 'netease'
   | 'qqmusic'
@@ -15,7 +19,16 @@ export type ConfigurableMediaSource =
   | 'bilibili_audio'
   | 'folia';
 
-export type SearchSourceFilter = 'auto' | ConfigurableMediaSource;
+export type SearchSourceFilter =
+  | 'auto'
+  | 'netease'
+  | 'qqmusic'
+  | 'bilibili'
+  | 'folia'
+  | 'bilibili_video'
+  | 'bilibili_audio';
+
+export type TrackVersionTag = 'original' | 'cover' | 'live' | 'instrumental' | 'remix';
 
 export type MediaKind = 'audio' | 'video';
 
@@ -82,10 +95,39 @@ export type ClientRole = 'console' | 'remote' | 'overlay' | 'request';
 
 export type GuardLevel = 0 | 1 | 2 | 3; // 0: 普通观众, 3: 舰长, 2: 提督, 1: 总督
 
+export interface SearchResultItem {
+  sourceId: string;
+  extraId?: string;
+  foliaSongRef?: string;
+  foliaProvider?: string;
+  bvid?: string;
+  cid?: number;
+  source: MediaSource;
+  mediaKind: MediaKind;
+  title: string;
+  artist: string;
+  album?: string;
+  coverUrl: string;
+  durationSec: number;
+  isVip?: boolean;
+  playCount?: number;
+  directUrl?: string;
+  embedUrl?: string;
+  versionTag?: TrackVersionTag;
+  mergedSources?: MediaSource[];
+  alternateCandidates?: SearchResultItem[];
+  retiredSource?: boolean;
+}
+
 export interface MediaTrack {
   id: string; // Unique queue item id
-  sourceId: string; // NetEase song id, QQ songmid, Kugou hash, BV id, au id, Folia id, or URL
-  extraId?: string; // Optional secondary id (e.g. Kugou album_id, QQ albumMid, Folia source key)
+  sourceId: string; // NetEase song id, QQ songmid, legacy Kugou hash, BV id, au id, Folia id, or URL
+  extraId?: string; // Optional secondary id (e.g. QQ albumMid, Folia provider)
+  foliaSongRef?: string; // Folia Stage canonical cross-provider reference, e.g. "netease:123456"
+  foliaProvider?: string; // Folia Stage provider identifier, e.g. "netease"
+  matchedFoliaSongRef?: string; // Actual Folia reference matched at playback time for non-Folia tracks
+  matchedFoliaProvider?: string;
+  matchedFoliaTitle?: string;
   bvid?: string;
   cid?: number;
   source: MediaSource;
@@ -105,24 +147,44 @@ export interface MediaTrack {
   directUrl?: string;
   embedUrl?: string;
   isIdleTrack?: boolean;
+  retiredSource?: boolean;
+  versionTag?: TrackVersionTag;
+  alternateCandidates?: SearchResultItem[];
 }
 
-export interface SearchResultItem {
-  sourceId: string;
-  extraId?: string;
-  bvid?: string;
-  cid?: number;
-  source: MediaSource;
-  mediaKind: MediaKind;
+export interface FailedTrackRecord {
+  id: string;
+  trackId: string;
   title: string;
   artist: string;
-  album?: string;
-  coverUrl: string;
-  durationSec: number;
-  isVip?: boolean;
-  playCount?: number;
-  directUrl?: string;
-  embedUrl?: string;
+  source: MediaSource;
+  sourceId: string;
+  requesterName: string;
+  engine: 'local' | 'folia';
+  reason: string;
+  errorCode?: string;
+  timestamp: number;
+  track: MediaTrack;
+}
+
+export type FoliaConnectionState =
+  | 'disabled'
+  | 'waiting'
+  | 'checking'
+  | 'connected'
+  | 'auth_failed'
+  | 'unavailable'
+  | 'reconnecting';
+
+export type FoliaPlayerState = 'IDLE' | 'PLAYING' | 'PAUSED';
+
+export interface FoliaControlCapabilities {
+  play?: boolean;
+  pause?: boolean;
+  resume?: boolean;
+  seek?: boolean;
+  previous?: boolean;
+  next?: boolean;
 }
 
 export interface PlaybackState {
@@ -137,6 +199,21 @@ export interface PlaybackState {
   resolvedMediaKind?: MediaKind;
   resolvedEmbedUrl?: string;
   streamWarning?: string;
+  playbackEngine?: 'local' | 'folia';
+  externalPlaybackStarted?: boolean;
+  playbackError?: string;
+  foliaPlayerState?: FoliaPlayerState;
+  foliaPlaybackContext?: string;
+  foliaSampledAtMs?: number;
+  foliaDurationSec?: number;
+  foliaControlCapabilities?: FoliaControlCapabilities;
+}
+
+export interface LocalPlaybackPolicy {
+  enableFailover: boolean;
+  skipWhenAllFailed: boolean;
+  resolveTimeoutSec: number;
+  maxFailoverAttempts: number;
 }
 
 export interface RequestRuleConfig {
@@ -146,9 +223,15 @@ export interface RequestRuleConfig {
   pinCommand: string; // e.g. "置顶"
   defaultSource: SearchSourceFilter;
   enabledSources: ConfigurableMediaSource[];
-  autoVipFallback: boolean; // Automatically match Bilibili rendition if VIP restricted
-  allowAudienceWebRequest: boolean;
-  allowVideoRequests: boolean;
+  enabledLocalSources: LocalPlatformSource[];
+  sourcePriority: LocalPlatformSource[];
+  bilibiliSourceMode: BilibiliSourceMode;
+  mergeSearchResults: boolean;
+  preferOriginalVersion: boolean;
+  localPlaybackPolicy: LocalPlaybackPolicy;
+  autoVipFallback: boolean; // Kept in sync with localPlaybackPolicy.enableFailover for backwards compatibility
+  allowAudienceWebRequest: boolean; // Legacy field kept false in desktop-only mode
+  allowVideoRequests: boolean; // Allow audience to request BV/AV video tracks
   maxQueueSize: number;
   maxPerUser: number;
   userCooldownSec: number;
@@ -163,6 +246,8 @@ export interface RequestRuleConfig {
   danmakuCaptureKeywords: string[]; // Extra keywords to capture in addition to command keywords
 }
 
+export type AccountVerificationStatus = 'verified' | 'pending' | 'invalid';
+
 export interface AccountProfile {
   loggedIn: boolean;
   uid?: string;
@@ -170,16 +255,31 @@ export interface AccountProfile {
   avatarUrl?: string;
   vipLabel?: string;
   updatedAt?: number;
+  verificationStatus?: AccountVerificationStatus;
+  verificationMessage?: string;
 }
 
 export interface FoliaBridgeStatus {
   enabled: boolean;
   connected: boolean;
+  connectionState?: FoliaConnectionState;
+  wsConnected?: boolean;
   baseUrl: string;
   hasToken: boolean;
-  syncPlaybackToFolia: boolean;
+  takeoverMode: boolean; // Single-output playback takeover: when true, ONLY Folia outputs audio
+  syncPlaybackToFolia: boolean; // Legacy field kept false to guarantee no dual-output
+  autoConnectOnStartup: boolean;
+  autoReconnect: boolean;
+  allowDanmakuControl: boolean;
+  upgradeNotice?: string;
   statusMessage?: string;
   currentFoliaTitle?: string;
+  currentPositionSec?: number;
+  currentDurationSec?: number;
+  playerState?: FoliaPlayerState;
+  playbackContext?: string;
+  controlCapabilities?: FoliaControlCapabilities;
+  lastErrorCode?: string;
   lastCheckedAt?: number;
 }
 
@@ -233,17 +333,19 @@ export interface RoomState {
   roomName: string;
   hasHostPasscode: boolean;
   identityBound: boolean;
+  obsOverlayCount: number;
   playback: PlaybackState;
   queue: MediaTrack[];
   history: MediaTrack[];
   idlePlaylist: MediaTrack[];
+  failedTracks: FailedTrackRecord[];
   rules: RequestRuleConfig;
   overlay: OverlayConfig;
   accounts: {
     bilibili: AccountProfile;
     netease: AccountProfile;
     qqmusic: AccountProfile;
-    kugou: AccountProfile;
+    kugou?: AccountProfile;
   };
   foliaBridge: FoliaBridgeStatus;
   liveBridge: LiveBridgeStatus;
@@ -251,14 +353,38 @@ export interface RoomState {
   devices: ConnectedDevice[];
 }
 
+export interface PortableFoliaPreferences {
+  baseUrl?: string;
+  enabled?: boolean;
+  takeoverMode?: boolean;
+  autoConnectOnStartup?: boolean;
+  autoReconnect?: boolean;
+  allowDanmakuControl?: boolean;
+}
+
 export interface PortableRoomConfig {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   exportedAt: string;
-  roomName: string;
-  bilibiliRoomId: string;
-  rules: RequestRuleConfig;
-  overlay: OverlayConfig;
-  idlePlaylist: MediaTrack[];
+  roomName?: string;
+  bilibiliRoomId?: string;
+  rules?: Partial<RequestRuleConfig>;
+  overlay?: Partial<OverlayConfig>;
+  idlePlaylist?: MediaTrack[];
+  foliaPreferences?: PortableFoliaPreferences;
+  playbackPreferences?: {
+    volume?: number;
+    preferVideoMode?: boolean;
+  };
+}
+
+export interface PortableImportPreview {
+  valid: boolean;
+  schemaVersion: 1 | 2 | 'unknown';
+  sectionsToOverwrite: string[];
+  warnings: string[];
+  errors: string[];
+  idleTrackCount: number;
+  retiredKugouCount: number;
 }
 
 export interface IdlePlaylistImportResult {
@@ -282,4 +408,3 @@ export interface WsServerMessage {
     | 'toast';
   payload: unknown;
 }
-

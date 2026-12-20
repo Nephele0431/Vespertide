@@ -1,5 +1,5 @@
 import { Disc3, Music2, Video } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { MediaSource } from '../types';
 import { isSafeMediaHref } from '../utils/format';
 
@@ -21,6 +21,11 @@ export function CoverArt({
   spinning = false,
 }: CoverArtProps) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
   const validSrc = isSafeMediaHref(src) && !failed ? src : '';
 
   const fallbackGradient =

@@ -102,23 +102,23 @@ export function ObsOverlayRenderer({
 
   // Smooth local progress interpolation between server updates
   const [displayPos, setDisplayPos] = useState(playback.positionSec);
+  const totalDur = playback.foliaDurationSec || track?.durationSec || 0;
 
   useEffect(() => {
     setDisplayPos(playback.positionSec);
   }, [playback.positionSec, track?.id, playback.updatedAt]);
 
   useEffect(() => {
-    if (!playback.isPlaying || !track) return;
+    if (!playback.isPlaying || !track || playback.externalPlaybackStarted === false) return;
     const timer = setInterval(() => {
       setDisplayPos((prev) => {
-        if (track.durationSec > 0 && prev >= track.durationSec) return track.durationSec;
+        if (totalDur > 0 && prev >= totalDur) return totalDur;
         return prev + 1;
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [playback.isPlaying, track]);
+  }, [playback.isPlaying, playback.externalPlaybackStarted, track, totalDur]);
 
-  const totalDur = track?.durationSec || 0;
   const pct = totalDur > 0 ? Math.min(100, (displayPos / totalDur) * 100) : 0;
   const maxUpcoming = Math.max(1, overlay.upcomingCount || 3);
   const upcoming = queue.slice(0, maxUpcoming);

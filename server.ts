@@ -8,7 +8,7 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 
 async function bootstrap() {
-  const { app, attachWebSocket } = createSyncBeatApp();
+  const { app, roomManager, attachWebSocket } = createSyncBeatApp();
   const server = http.createServer(app);
   attachWebSocket(server);
 
@@ -33,6 +33,13 @@ async function bootstrap() {
   server.listen(PORT, '0.0.0.0', () => {
     printServerUrls(PORT);
   });
+
+  const shutdown = () => {
+    roomManager.dispose();
+    server.close(() => process.exit(0));
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
 bootstrap().catch((err) => {

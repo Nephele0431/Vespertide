@@ -4,11 +4,14 @@ import type {
   ClientRole,
   ConnectedDevice,
   DanmakuEventItem,
+  FoliaConnectionState,
+  FoliaPlayerState,
   GuardLevel,
   IdlePlaylistImportResult,
   MediaTrack,
   OverlayConfig,
   PlaybackState,
+  PortableImportPreview,
   PortableRoomConfig,
   RequestRuleConfig,
   RoomState,
@@ -16,6 +19,44 @@ import type {
   SearchSourceFilter,
   WsServerMessage,
 } from '../types';
+
+export interface RoomDiagnosticsInfo {
+  roomCode: string;
+  dataDir: string;
+  port?: number;
+  obsOverlayCount: number;
+  bilibiliRoomId: string;
+  bilibiliAnchorUid?: string;
+  hasHostPasscode: boolean;
+  identityBound: boolean;
+  foliaTakeoverMode: boolean;
+  foliaConnectionState: string;
+}
+
+export interface FoliaAutoDetectResponse {
+  ok: boolean;
+  found: boolean;
+  connected: boolean;
+  connectionState: FoliaConnectionState;
+  baseUrl?: string;
+  hasToken: boolean;
+  message: string;
+  state: RoomState;
+}
+
+export interface FoliaTestResponse {
+  ok: boolean;
+  isTemporary: boolean;
+  result: {
+    connected: boolean;
+    connectionState: FoliaConnectionState;
+    statusMessage: string;
+    currentFoliaTitle?: string;
+    playerState?: FoliaPlayerState;
+    errorCode?: string;
+  };
+  state: RoomState;
+}
 
 export interface RoomApiError {
   message: string;
@@ -204,7 +245,20 @@ export function useRoomSync(
             setRoomState((prev) => (prev ? { ...prev, queue } : prev));
           } else if (msg.type === 'devices:update') {
             const devices = msg.payload as ConnectedDevice[];
-            setRoomState((prev) => (prev ? { ...prev, devices } : prev));
+            const msgWithCount = msg as WsServerMessage & { obsOverlayCount?: unknown };
+            const obsCount =
+              typeof msgWithCount.obsOverlayCount === 'number'
+                ? msgWithCount.obsOverlayCount
+                : undefined;
+            setRoomState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    devices,
+                    obsOverlayCount: obsCount ?? prev.obsOverlayCount,
+                  }
+                : prev,
+            );
           } else if (msg.type === 'danmaku:event') {
             const item = msg.payload as DanmakuEventItem;
             setRoomState((prev) => {
@@ -325,31 +379,26 @@ export function useRoomSync(
     }
   }, [apiFetch, roomCode]);
 
-  const bindIdentityCode = useCallback(
-    async (identityCode: string) => {
-      const res = await apiFetch<{
-        ok: boolean;
-        roomCode: string;
-        token: string;
-        isNewRoom: boolean;
-        migrated: boolean;
-        state: RoomState;
-      }>('/api/rooms/identity/bind', {
-        method: 'POST',
-        body: JSON.stringify({
-          identityCode,
-          currentRoomCode: roomCode,
-        }),
-      });
-      if (res.roomCode === roomCode) {
-        hostTokenRef.current = res.token;
-        setHostToken(res.token);
-        setAuthRequired(false);
-        setRoomState(res.state);
+  const migrateLockedRoomToLocal = useCallback(
+    async (passcode: string) => {
+      const res = await apiFetch<{ ok: boolean; state: RoomState }>(
+        `/api/rooms/${encodeURIComponent(roomCode)}/auth/migrate-local`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ passcode }),
+        },
+      );
+      hostTokenRef.current = '';
+      setHostToken('');
+      setAuthRequired(false);
+      setRoomState(res.state);
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && role === 'console') {
+        ws.send(JSON.stringify({ type: 'auth:upgrade' }));
       }
-      return res;
+      return res.state;
     },
-    [apiFetch, roomCode],
+    [apiFetch, roomCode, role],
   );
 
   const searchTracks = useCallback(
@@ -419,17 +468,68 @@ export function useRoomSync(
     [apiFetch, roomCode],
   );
 
-  const fallbackPlaybackToBilibili = useCallback(
-    async (trackId?: string) => {
-      const res = await apiFetch<{ ok: boolean; state: RoomState }>(
-        `/api/rooms/${encodeURIComponent(roomCode)}/playback/fallback`,
+  const reportLocalPlaybackError = useCallback(
+    async (trackId: string, detail?: string) => {
+      const res = await apiFetch<{
+        handled: boolean;
+        action: 'ignored' | 'failover' | 'skipped' | 'stopped';
+        state: RoomState;
+      }>(`/api/rooms/${encodeURIComponent(roomCode)}/playback/local-error`, {
+        method: 'POST',
+        body: JSON.stringify({ trackId, detail }),
+      });
+      if (res.state) {
+        setRoomState(res.state);
+      }
+      return res;
+    },
+    [apiFetch, roomCode],
+  );
+
+  const retryCurrentTrack = useCallback(async () => {
+    const state = await apiFetch<RoomState>(
+      `/api/rooms/${encodeURIComponent(roomCode)}/playback/retry`,
+      { method: 'POST' },
+    );
+    setRoomState(state);
+    return state;
+  }, [apiFetch, roomCode]);
+
+  const retryFailedTrack = useCallback(
+    async (recordId: string) => {
+      const state = await apiFetch<RoomState>(
+        `/api/rooms/${encodeURIComponent(roomCode)}/playback/failed/${encodeURIComponent(recordId)}/retry`,
+        { method: 'POST' },
+      );
+      setRoomState(state);
+      return state;
+    },
+    [apiFetch, roomCode],
+  );
+
+  const clearFailedTracks = useCallback(async () => {
+    const state = await apiFetch<RoomState>(
+      `/api/rooms/${encodeURIComponent(roomCode)}/playback/failed`,
+      { method: 'DELETE' },
+    );
+    setRoomState(state);
+    return state;
+  }, [apiFetch, roomCode]);
+
+  const rematchTrack = useCallback(
+    async (listType: 'queue' | 'idle', trackId: string, replacement: SearchResultItem) => {
+      const state = await apiFetch<RoomState>(
+        `/api/rooms/${encodeURIComponent(roomCode)}/tracks/rematch`,
         {
           method: 'POST',
-          body: JSON.stringify({ trackId }),
+          body: JSON.stringify({ listType, trackId, replacement }),
         },
       );
-      setRoomState(res.state);
-      return res.ok;
+      if (listType === 'idle') {
+        saveRememberedIdlePlaylist(roomCode, state.idlePlaylist);
+      }
+      setRoomState(state);
+      return state;
     },
     [apiFetch, roomCode],
   );
@@ -681,6 +781,40 @@ export function useRoomSync(
     return state;
   }, [apiFetch, roomCode]);
 
+  const generateQQQr = useCallback(async () => {
+    return apiFetch<{ qrSessionId: string; qrDataUrl: string }>(
+      `/api/rooms/${encodeURIComponent(roomCode)}/accounts/qqmusic/qr/generate`,
+      { method: 'POST' },
+    );
+  }, [apiFetch, roomCode]);
+
+  const pollQQQr = useCallback(
+    async (qrSessionId: string) => {
+      return apiFetch<{
+        status: 'waiting' | 'scanned' | 'expired' | 'confirmed' | 'cancelled' | 'invalid' | 'network_error';
+        message: string;
+        profile?: AccountProfile;
+      }>(`/api/rooms/${encodeURIComponent(roomCode)}/accounts/qqmusic/qr/poll`, {
+        method: 'POST',
+        body: JSON.stringify({ qrSessionId }),
+      });
+    },
+    [apiFetch, roomCode],
+  );
+
+  const cancelQQQr = useCallback(
+    async (qrSessionId: string) => {
+      return apiFetch<{ ok: boolean }>(
+        `/api/rooms/${encodeURIComponent(roomCode)}/accounts/qqmusic/qr/cancel`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ qrSessionId }),
+        },
+      );
+    },
+    [apiFetch, roomCode],
+  );
+
   const loginQQMusicCookie = useCallback(
     async (cookie: string) => {
       const res = await apiFetch<{ ok: boolean; profile: AccountProfile; state: RoomState }>(
@@ -705,25 +839,10 @@ export function useRoomSync(
     return state;
   }, [apiFetch, roomCode]);
 
-  const loginKugouCookie = useCallback(
-    async (cookie: string) => {
-      const res = await apiFetch<{ ok: boolean; profile: AccountProfile; state: RoomState }>(
-        `/api/rooms/${encodeURIComponent(roomCode)}/accounts/kugou/cookie`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ cookie }),
-        },
-      );
-      setRoomState(res.state);
-      return res;
-    },
-    [apiFetch, roomCode],
-  );
-
-  const logoutKugou = useCallback(async () => {
+  const verifyAccounts = useCallback(async () => {
     const state = await apiFetch<RoomState>(
-      `/api/rooms/${encodeURIComponent(roomCode)}/accounts/kugou`,
-      { method: 'DELETE' },
+      `/api/rooms/${encodeURIComponent(roomCode)}/accounts/verify`,
+      { method: 'POST' },
     );
     setRoomState(state);
     return state;
@@ -735,7 +854,11 @@ export function useRoomSync(
       baseUrl?: string;
       token?: string;
       clearToken?: boolean;
-      syncPlaybackToFolia?: boolean;
+      takeoverMode?: boolean;
+      autoConnectOnStartup?: boolean;
+      autoReconnect?: boolean;
+      allowDanmakuControl?: boolean;
+      dismissUpgradeNotice?: boolean;
     }) => {
       const state = await apiFetch<RoomState>(
         `/api/rooms/${encodeURIComponent(roomCode)}/folia/config`,
@@ -750,18 +873,53 @@ export function useRoomSync(
     [apiFetch, roomCode],
   );
 
-  const testFoliaConnection = useCallback(async () => {
-    const state = await apiFetch<RoomState>(
-      `/api/rooms/${encodeURIComponent(roomCode)}/folia/test`,
+  const autoDetectFolia = useCallback(async () => {
+    const res = await apiFetch<FoliaAutoDetectResponse>(
+      `/api/rooms/${encodeURIComponent(roomCode)}/folia/autodetect`,
       { method: 'POST' },
     );
-    setRoomState(state);
-    return state;
+    if (res.state) {
+      setRoomState(res.state);
+    }
+    return res;
   }, [apiFetch, roomCode]);
+
+  const testFoliaConnection = useCallback(
+    async (draft?: { baseUrl?: string; token?: string }) => {
+      const payload: { baseUrl?: string; token?: string } = {};
+      if (draft?.baseUrl !== undefined) payload.baseUrl = draft.baseUrl;
+      if (draft?.token !== undefined && draft.token.trim()) payload.token = draft.token;
+      const res = await apiFetch<FoliaTestResponse>(
+        `/api/rooms/${encodeURIComponent(roomCode)}/folia/test`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+      if (!res.isTemporary && res.state) {
+        setRoomState(res.state);
+      }
+      return res;
+    },
+    [apiFetch, roomCode],
+  );
 
   const exportConfig = useCallback(async () => {
     return apiFetch<PortableRoomConfig>(`/api/rooms/${encodeURIComponent(roomCode)}/export`);
   }, [apiFetch, roomCode]);
+
+  const previewImportConfig = useCallback(
+    async (cfg: unknown) => {
+      return apiFetch<PortableImportPreview>(
+        `/api/rooms/${encodeURIComponent(roomCode)}/import/preview`,
+        {
+          method: 'POST',
+          body: JSON.stringify(cfg),
+        },
+      );
+    },
+    [apiFetch, roomCode],
+  );
 
   const importConfig = useCallback(
     async (cfg: Partial<PortableRoomConfig>) => {
@@ -779,6 +937,12 @@ export function useRoomSync(
     [apiFetch, roomCode],
   );
 
+  const getDiagnostics = useCallback(async () => {
+    return apiFetch<RoomDiagnosticsInfo>(
+      `/api/rooms/${encodeURIComponent(roomCode)}/diagnostics`,
+    );
+  }, [apiFetch, roomCode]);
+
   return {
     roomState,
     wsConnected,
@@ -790,13 +954,17 @@ export function useRoomSync(
     verifyPasscode,
     setPasscode,
     logoutHost,
-    bindIdentityCode,
+    migrateLockedRoomToLocal,
     sendPlaybackProgress,
     searchTracks,
     enqueueTrack,
     queueAction,
     updatePlayback,
-    fallbackPlaybackToBilibili,
+    reportLocalPlaybackError,
+    retryCurrentTrack,
+    retryFailedTrack,
+    clearFailedTracks,
+    rematchTrack,
     updateRules,
     updateOverlay,
     updateRoomName,
@@ -815,13 +983,18 @@ export function useRoomSync(
     pollNetEaseQr,
     loginNetEaseCookie,
     logoutNetEase,
+    generateQQQr,
+    pollQQQr,
+    cancelQQQr,
     loginQQMusicCookie,
     logoutQQMusic,
-    loginKugouCookie,
-    logoutKugou,
+    verifyAccounts,
     saveFoliaConfig,
+    autoDetectFolia,
     testFoliaConnection,
     exportConfig,
+    previewImportConfig,
     importConfig,
+    getDiagnostics,
   };
 }

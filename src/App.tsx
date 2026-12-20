@@ -1,7 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AudienceRequestView } from './components/AudienceRequestView';
 import { ObsOverlayView } from './components/ObsOverlayView';
-import { RemoteControllerView } from './components/RemoteControllerView';
 import { StudioConsole } from './components/StudioConsole';
 import type { OverlayLayoutMode, OverlaySkin } from './types';
 
@@ -44,7 +42,8 @@ function getOrCreateConsoleRoomCode(): string {
 }
 
 function readUrlContext(): {
-  mode: 'console' | 'overlay' | 'remote' | 'request';
+  mode: 'console' | 'overlay' | 'retired';
+  retiredKind?: 'remote' | 'request';
   roomCode: string;
   skin?: OverlaySkin;
   layout?: OverlayLayoutMode;
@@ -52,9 +51,16 @@ function readUrlContext(): {
   height?: number;
 } {
   const params = new URLSearchParams(window.location.search);
-  const rawMode = params.get('mode');
-  const mode =
-    rawMode === 'overlay' || rawMode === 'remote' || rawMode === 'request' ? rawMode : 'console';
+  const rawMode = (params.get('mode') || '').trim().toLowerCase();
+
+  let mode: 'console' | 'overlay' | 'retired' = 'console';
+  let retiredKind: 'remote' | 'request' | undefined;
+  if (rawMode === 'overlay') {
+    mode = 'overlay';
+  } else if (rawMode === 'remote' || rawMode === 'request') {
+    mode = 'retired';
+    retiredKind = rawMode;
+  }
 
   const rawRoom = (params.get('room') || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
   let roomCode: string;
@@ -80,7 +86,36 @@ function readUrlContext(): {
   const width = Number.isFinite(parsedW) && parsedW > 0 ? Math.round(parsedW) : undefined;
   const height = Number.isFinite(parsedH) && parsedH > 0 ? Math.round(parsedH) : undefined;
 
-  return { mode, roomCode, skin, layout, width, height };
+  return { mode, retiredKind, roomCode, skin, layout, width, height };
+}
+
+function RetiredEntryNotice({ kind }: { kind?: 'remote' | 'request' }) {
+  const title = kind === 'remote' ? '副屏遥控入口已下线' : '观众网页点歌入口已下线';
+  const desc =
+    kind === 'remote'
+      ? 'Vespertide 桌面版已聚焦本机主控体验，不再提供跨设备副屏遥控页面。请直接在本机桌面主控台进行播控与队列管理。'
+      : 'Vespertide 桌面版已停止提供观众网页自助点歌入口。观众请直接在 B站直播间发送点歌弹幕参与点歌。';
+
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 p-6">
+      <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-3 shadow-xs">
+        <div className="flex items-center gap-2.5">
+          <img
+            src="/app-icon.png"
+            alt="Vespertide"
+            referrerPolicy="no-referrer"
+            className="w-7 h-7 rounded-md object-cover shrink-0"
+          />
+          <span className="text-sm font-semibold">Vespertide 桌面版</span>
+        </div>
+        <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100">{title}</h1>
+        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">{desc}</p>
+        <p className="text-[11px] text-slate-400 dark:text-slate-500 pt-1">
+          OBS 透明组件（mode=overlay）不受影响，原有浏览器源链接可继续正常使用。
+        </p>
+      </div>
+    </div>
+  );
 }
 
 export default function App() {
@@ -118,8 +153,7 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // When opening console without an explicit ?room= URL param and not already in a bound BL- room,
-  // automatically resume the last active authenticated/local room so restarting the app stays logged in.
+  // Automatically resume the last active workspace so restarting the app stays in the original workspace.
   useEffect(() => {
     if (urlCtx.mode !== 'console') return;
     const params = new URLSearchParams(window.location.search);
@@ -179,12 +213,8 @@ export default function App() {
     );
   }
 
-  if (urlCtx.mode === 'remote') {
-    return <RemoteControllerView roomCode={urlCtx.roomCode} />;
-  }
-
-  if (urlCtx.mode === 'request') {
-    return <AudienceRequestView roomCode={urlCtx.roomCode} />;
+  if (urlCtx.mode === 'retired') {
+    return <RetiredEntryNotice kind={urlCtx.retiredKind} />;
   }
 
   return (

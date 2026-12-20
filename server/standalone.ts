@@ -33,6 +33,8 @@ export async function startStandaloneServer(preferredPort?: number): Promise<{
   const server = http.createServer(app);
   attachWebSocket(server);
 
+  const bindHost = (process.env.SYNCBEAT_HOST || '127.0.0.1').trim() || '127.0.0.1';
+
   const tryListen = (port: number, attemptsLeft: number): Promise<number> =>
     new Promise((resolve, reject) => {
       const onError = (err: NodeJS.ErrnoException) => {
@@ -49,11 +51,11 @@ export async function startStandaloneServer(preferredPort?: number): Promise<{
       };
       server.once('error', onError);
       server.once('listening', onListening);
-      server.listen(port, '0.0.0.0');
+      server.listen(port, bindHost);
     });
 
   const boundPort = await tryListen(startPort, 20);
-  printServerUrls(boundPort);
+  printServerUrls(boundPort, bindHost);
   return { server, port: boundPort, roomManager };
 }
 
@@ -62,7 +64,7 @@ if (typeof require !== 'undefined' && require.main === module) {
   startStandaloneServer()
     .then(({ roomManager, server }) => {
       const shutdown = () => {
-        roomManager.flushPersist();
+        roomManager.dispose();
         server.close(() => process.exit(0));
       };
       process.once('SIGINT', shutdown);

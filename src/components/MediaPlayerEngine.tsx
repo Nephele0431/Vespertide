@@ -4,7 +4,9 @@ import {
   Headphones,
   Pause,
   Play,
+  RotateCcw,
   SkipForward,
+  Sparkles,
   Video,
   Volume2,
   VolumeX,
@@ -16,7 +18,7 @@ import { CoverArt } from './CoverArt';
 
 interface MediaPlayerEngineProps {
   playback: PlaybackState;
-  autoVipFallback?: boolean;
+  foliaTakeoverMode?: boolean;
   compact?: boolean;
   onExpandConsole?: () => void;
   onUpdatePlayback: (
@@ -28,18 +30,20 @@ interface MediaPlayerEngineProps {
       preferVideoMode: boolean;
     }>,
   ) => Promise<unknown>;
-  onFallbackToBilibili?: (trackId?: string) => Promise<boolean>;
+  onReportLocalError?: (trackId: string, detail?: string) => Promise<unknown>;
+  onRetryTrack?: () => Promise<unknown>;
   onNext: () => Promise<unknown>;
   onProgressSync: (positionSec: number) => void;
 }
 
 export function MediaPlayerEngine({
   playback,
-  autoVipFallback = true,
+  foliaTakeoverMode = false,
   compact = false,
   onExpandConsole,
   onUpdatePlayback,
-  onFallbackToBilibili,
+  onReportLocalError,
+  onRetryTrack,
   onNext,
   onProgressSync,
 }: MediaPlayerEngineProps) {
@@ -49,27 +53,116 @@ export function MediaPlayerEngine({
   const [localDuration, setLocalDuration] = useState(0);
   const [mediaError, setMediaError] = useState('');
   const [useEmbedFallback, setUseEmbedFallback] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const lastSyncRef = useRef(0);
-  const fallbackAttemptedTrackRef = useRef<string | null>(null);
+  const foliaSeekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reportedErrorTrackRef = useRef<string | null>(null);
 
   const track = playback.currentTrack;
-  const hasStream = Boolean(playback.resolvedStreamUrl && isSafeMediaHref(playback.resolvedStreamUrl));
-  const hasEmbed = Boolean(playback.resolvedEmbedUrl && isSafeMediaHref(playback.resolvedEmbedUrl));
-  const isNativeVideo = hasStream && playback.resolvedMediaKind === 'video' && playback.preferVideoMode && !useEmbedFallback;
-  const showEmbedPlayer = Boolean(
-    track && hasEmbed && ((!hasStream && playback.isPlaying) || useEmbedFallback),
+  const isFoliaEngine = Boolean(
+    foliaTakeoverMode ||
+      (track &&
+        (playback.playbackEngine === 'folia' || track.source === 'folia')),
   );
+  const hasStream = Boolean(
+    !isFoliaEngine && playback.resolvedStreamUrl && isSafeMediaHref(playback.resolvedStreamUrl),
+  );
+  const hasEmbed = Boolean(
+    !isFoliaEngine && playback.resolvedEmbedUrl && isSafeMediaHref(playback.resolvedEmbedUrl),
+  );
+  const isNativeVideo =
+    !isFoliaEngine &&
+    hasStream &&
+    playback.resolvedMediaKind === 'video' &&
+    playback.preferVideoMode &&
+    !useEmbedFallback;
+  const showEmbedPlayer = Boolean(
+    !isFoliaEngine && track && hasEmbed && ((!hasStream && playback.isPlaying) || useEmbedFallback),
+  );
+  const foliaFailed = isFoliaEngine && playback.externalPlaybackStarted === false;
+  const canSeekFolia = Boolean(
+    isFoliaEngine &&
+      !foliaFailed &&
+      playback.foliaControlCapabilities?.seek !== false &&
+      (playback.foliaDurationSec || track?.durationSec || 0) > 0,
+  );
+
+  // Cleanup pending Folia seek debounce timer
+  useEffect(
+    () => () => {
+      if (foliaSeekTimerRef.current) {
+        clearTimeout(foliaSeekTimerRef.current);
+        foliaSeekTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  // Immediately stop local HTMLMediaElements when entering Folia takeover mode
+  useEffect(() => {
+    if (!isFoliaEngine) return;
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute('src');
+    }
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.removeAttribute('src');
+    }
+  }, [isFoliaEngine]);
 
   // Reset local error/embed state when track changes
   useEffect(() => {
     setMediaError('');
     setUseEmbedFallback(false);
-    setLocalTime(0);
-    setLocalDuration(track?.durationSec || 0);
+    reportedErrorTrackRef.current = null;
+    setLocalTime(playback.positionSec || 0);
+    setLocalDuration(playback.foliaDurationSec || track?.durationSec || 0);
   }, [track?.id, playback.resolvedStreamUrl, playback.preferVideoMode]);
 
-  // Sync play/pause & volume to active HTMLMediaElement
+  // Keep Folia external playback progress smoothly interpolated from sampled positionMs/sampledAtMs
   useEffect(() => {
+    if (!isFoliaEngine || !track) return;
+    const durationCap = playback.foliaDurationSec || track.durationSec || 0;
+    if (durationCap > 0) {
+      setLocalDuration(durationCap);
+    }
+
+    const computePos = () => {
+      const basePos = Math.max(0, playback.positionSec || 0);
+      if (!playback.isPlaying || foliaFailed) {
+        return durationCap > 0 ? Math.min(durationCap, basePos) : basePos;
+      }
+      const anchor = playback.foliaSampledAtMs || playback.updatedAt || Date.now();
+      const elapsedSec = Math.max(0, (Date.now() - anchor) / 1000);
+      const next = basePos + elapsedSec;
+      return durationCap > 0 ? Math.min(durationCap, next) : next;
+    };
+
+    setLocalTime(computePos());
+    if (!playback.isPlaying || foliaFailed) {
+      return;
+    }
+
+    const timer = setInterval(() => {
+      setLocalTime(computePos());
+    }, 500);
+    return () => clearInterval(timer);
+  }, [
+    isFoliaEngine,
+    foliaFailed,
+    track?.id,
+    track?.durationSec,
+    playback.isPlaying,
+    playback.positionSec,
+    playback.foliaSampledAtMs,
+    playback.updatedAt,
+    playback.foliaDurationSec,
+  ]);
+
+  // Sync play/pause & volume to active HTMLMediaElement (local playback only)
+  useEffect(() => {
+    if (isFoliaEngine) return;
     const el = isNativeVideo ? videoRef.current : audioRef.current;
     if (!el || !hasStream || showEmbedPlayer) return;
 
@@ -84,6 +177,7 @@ export function MediaPlayerEngine({
       el.pause();
     }
   }, [
+    isFoliaEngine,
     track?.id,
     playback.isPlaying,
     playback.volume,
@@ -94,17 +188,19 @@ export function MediaPlayerEngine({
     showEmbedPlayer,
   ]);
 
-  // Sync external seek from remote device
+  // Sync external seek from remote device (local playback only)
   useEffect(() => {
+    if (isFoliaEngine) return;
     const el = isNativeVideo ? videoRef.current : audioRef.current;
     if (!el || !hasStream || showEmbedPlayer) return;
     if (Math.abs(el.currentTime - playback.positionSec) > 3.5) {
       el.currentTime = playback.positionSec;
       setLocalTime(playback.positionSec);
     }
-  }, [playback.positionSec, hasStream, isNativeVideo, showEmbedPlayer]);
+  }, [isFoliaEngine, playback.positionSec, hasStream, isNativeVideo, showEmbedPlayer]);
 
   const handleTimeUpdate = (el: HTMLMediaElement) => {
+    if (isFoliaEngine) return;
     const t = el.currentTime || 0;
     setLocalTime(t);
     if (el.duration && Number.isFinite(el.duration)) {
@@ -118,50 +214,59 @@ export function MediaPlayerEngine({
   };
 
   const handleSeek = (nextSec: number) => {
-    setLocalTime(nextSec);
+    const clamped = Math.max(0, Math.round(nextSec));
+    setLocalTime(clamped);
+    if (isFoliaEngine) {
+      if (foliaSeekTimerRef.current) clearTimeout(foliaSeekTimerRef.current);
+      foliaSeekTimerRef.current = setTimeout(() => {
+        foliaSeekTimerRef.current = null;
+        void onUpdatePlayback({ positionSec: clamped });
+      }, 180);
+      return;
+    }
     const el = isNativeVideo ? videoRef.current : audioRef.current;
     if (el && hasStream && !showEmbedPlayer) {
-      el.currentTime = nextSec;
+      el.currentTime = clamped;
     }
-    void onUpdatePlayback({ positionSec: nextSec });
+    void onUpdatePlayback({ positionSec: clamped });
   };
 
   const handleMediaError = () => {
+    if (isFoliaEngine) return;
     if (hasEmbed) {
       setUseEmbedFallback(true);
       setMediaError('');
       return;
     }
 
-    if (
-      track &&
-      autoVipFallback &&
-      onFallbackToBilibili &&
-      track.source !== 'bilibili_video' &&
-      !track.isVipFallback &&
-      fallbackAttemptedTrackRef.current !== track.id
-    ) {
-      fallbackAttemptedTrackRef.current = track.id;
-      setMediaError('当前音源流加载受阻，正在自动尝试切换至 B站替补音源…');
-      void onFallbackToBilibili(track.id)
-        .then((ok) => {
-          if (ok) {
-            setMediaError('');
-          } else {
-            setMediaError('当前音源流加载受阻且未匹配到可用 B站替补音源，可点击切歌重试');
-          }
-        })
+    if (track && onReportLocalError && reportedErrorTrackRef.current !== `${track.id}:${playback.resolvedStreamUrl || ''}`) {
+      reportedErrorTrackRef.current = `${track.id}:${playback.resolvedStreamUrl || ''}`;
+      setMediaError('当前本地音频流加载受阻，正在按本地异常处理策略尝试换源或跳过…');
+      void onReportLocalError(track.id, '本地媒体流加载失败')
         .catch(() => {
-          setMediaError('当前音源流加载受阻，可点击切歌或切换登录态后重试');
+          setMediaError('当前音源流加载受阻，可点击切歌或重试播放');
         });
       return;
     }
 
-    setMediaError('当前音源流加载受阻，可点击切歌或切换登录态后重试');
+    setMediaError('当前音源流加载受阻，可点击切歌或重试播放');
   };
 
-  const totalDuration = localDuration || track?.durationSec || 0;
+  const handleRetry = async () => {
+    if (!onRetryTrack || retrying) return;
+    setRetrying(true);
+    try {
+      await onRetryTrack();
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const totalDuration = isFoliaEngine
+    ? playback.foliaDurationSec || track?.durationSec || localDuration || 0
+    : localDuration || track?.durationSec || 0;
   const progressPct = totalDuration > 0 ? Math.min(100, (localTime / totalDuration) * 100) : 0;
+  const noticeText = mediaError || playback.playbackError || playback.streamWarning;
 
   return (
     <section
@@ -220,7 +325,7 @@ export function MediaPlayerEngine({
       )}
 
       {/* Hidden HTML5 Audio element for audio-only playback */}
-      {track && hasStream && !isNativeVideo && !showEmbedPlayer && playback.resolvedStreamUrl && (
+      {!isFoliaEngine && track && hasStream && !isNativeVideo && !showEmbedPlayer && playback.resolvedStreamUrl && (
         <audio
           ref={audioRef}
           key={`${track.id}-${playback.resolvedStreamUrl}`}
@@ -269,8 +374,16 @@ export function MediaPlayerEngine({
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
+                disabled={isFoliaEngine}
                 onClick={() => void onUpdatePlayback({ muted: !playback.muted })}
-                className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 transition-colors"
+                className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+                title={
+                  isFoliaEngine
+                    ? 'Folia Stage API 暂不支持独立音量控制，请在 Folia 客户端调节音量'
+                    : playback.muted
+                      ? '取消静音'
+                      : '静音'
+                }
                 aria-label={playback.muted ? '取消静音' : '静音'}
               >
                 {playback.muted || playback.volume === 0 ? (
@@ -320,7 +433,7 @@ export function MediaPlayerEngine({
                   当前暂无播放曲目
                 </h2>
                 <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  在聚合点歌库点播网易云、QQ音乐、酷狗、B站或 Folia 曲目，或点击右侧按钮启动空闲歌单。
+                  在聚合点歌库点播网易云、QQ音乐、B站或 Folia 曲目，或点击右侧按钮启动空闲歌单。
                 </p>
               </div>
             </div>
@@ -344,8 +457,16 @@ export function MediaPlayerEngine({
                   roundedClass="rounded-lg"
                 />
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                     <span>{formatSourceLabel(track.source)}</span>
+                    {track.foliaProvider && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono text-[11px] text-violet-600 dark:text-violet-400">
+                          {track.foliaProvider}
+                        </span>
+                      </>
+                    )}
                     <span aria-hidden="true">·</span>
                     <span>点歌人：{track.requesterName}</span>
                     {track.isVipFallback && (
@@ -369,33 +490,46 @@ export function MediaPlayerEngine({
 
               {/* Transport & Mode Controls */}
               <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                {/* Audio / Video Mode Switch (BiliAudioBot capability) */}
-                <div className="flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                  <button
-                    type="button"
-                    onClick={() => void onUpdatePlayback({ preferVideoMode: false })}
-                    className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                      !playback.preferVideoMode
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    <Headphones className="w-3.5 h-3.5" />
-                    纯音频
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void onUpdatePlayback({ preferVideoMode: true })}
-                    className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                      playback.preferVideoMode
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    <Video className="w-3.5 h-3.5" />
-                    MV 视频
-                  </button>
-                </div>
+                {isFoliaEngine ? (
+                  <div className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-violet-200 dark:border-violet-800/70 bg-violet-50/70 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300 whitespace-nowrap">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>
+                      {foliaFailed
+                        ? 'Folia 播放未启动'
+                        : playback.foliaPlayerState === 'PAUSED'
+                          ? 'Folia 已暂停'
+                          : 'Folia 外部播放'}
+                    </span>
+                  </div>
+                ) : (
+                  /* Audio / Video Mode Switch (BiliAudioBot capability) */
+                  <div className="flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                    <button
+                      type="button"
+                      onClick={() => void onUpdatePlayback({ preferVideoMode: false })}
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        !playback.preferVideoMode
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Headphones className="w-3.5 h-3.5" />
+                      纯音频
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onUpdatePlayback({ preferVideoMode: true })}
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        playback.preferVideoMode
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Video className="w-3.5 h-3.5" />
+                      MV 视频
+                    </button>
+                  </div>
+                )}
 
                 {hasEmbed && !showEmbedPlayer && (
                   <button
@@ -448,7 +582,7 @@ export function MediaPlayerEngine({
                     max={Math.max(1, totalDuration)}
                     value={Math.min(localTime, Math.max(1, totalDuration))}
                     onChange={(e) => handleSeek(Number(e.target.value))}
-                    disabled={showEmbedPlayer || !hasStream}
+                    disabled={isFoliaEngine ? !canSeekFolia : showEmbedPlayer || !hasStream}
                     aria-label="播放进度"
                     className="absolute inset-0 w-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
                   />
@@ -459,11 +593,19 @@ export function MediaPlayerEngine({
               </div>
 
               {/* Volume slider */}
-              <div className="flex items-center gap-2 sm:w-36 shrink-0">
+              <div
+                className={`flex items-center gap-2 sm:w-36 shrink-0 ${isFoliaEngine ? 'opacity-45' : ''}`}
+                title={
+                  isFoliaEngine
+                    ? 'Folia Stage API 暂不支持独立音量控制，请在 Folia 客户端调节音量'
+                    : undefined
+                }
+              >
                 <button
                   type="button"
+                  disabled={isFoliaEngine}
                   onClick={() => void onUpdatePlayback({ muted: !playback.muted })}
-                  className="p-1.5 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 transition-colors"
+                  className="p-1.5 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 disabled:cursor-not-allowed transition-colors"
                   aria-label={playback.muted ? '取消静音' : '静音'}
                 >
                   {playback.muted || playback.volume === 0 ? (
@@ -477,6 +619,7 @@ export function MediaPlayerEngine({
                   min={0}
                   max={1}
                   step={0.02}
+                  disabled={isFoliaEngine}
                   value={playback.muted ? 0 : playback.volume}
                   onChange={(e) =>
                     void onUpdatePlayback({
@@ -485,16 +628,35 @@ export function MediaPlayerEngine({
                     })
                   }
                   aria-label="音量"
-                  className="w-full accent-rose-600 cursor-pointer"
+                  className="w-full accent-rose-600 cursor-pointer disabled:cursor-not-allowed"
                 />
               </div>
             </div>
 
-            {/* Real Stream / Fallback Notice */}
-            {(mediaError || playback.streamWarning) && (
-              <div className="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 rounded-lg px-3 py-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{mediaError || playback.streamWarning}</span>
+            {/* Real Stream / Folia / Fallback Notice */}
+            {noticeText && (
+              <div
+                className={`flex items-start justify-between gap-3 text-xs rounded-lg px-3 py-2 border ${
+                  foliaFailed
+                    ? 'text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/60'
+                    : 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900/60'
+                }`}
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="break-words">{noticeText}</span>
+                </div>
+                {foliaFailed && onRetryTrack && (
+                  <button
+                    type="button"
+                    disabled={retrying}
+                    onClick={() => void handleRetry()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/60 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    {retrying ? '重试中...' : '重试播放'}
+                  </button>
+                )}
               </div>
             )}
           </div>

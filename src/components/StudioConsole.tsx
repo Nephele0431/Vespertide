@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpCircle,
@@ -23,20 +24,28 @@ import {
   RefreshCw,
   Search,
   Send,
-  Share2,
+  Settings,
   Shuffle,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   Trash2,
   Unplug,
   Upload,
   UserCheck,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type DesktopPlaybackCommand, useDesktopBridge } from '../hooks/useDesktopBridge';
 import { useRoomSync } from '../hooks/useRoomSync';
 import { useSkinMods } from '../hooks/useSkinMods';
-import type { GuardLevel, OverlaySkin, SearchResultItem, SearchSourceFilter } from '../types';
+import type {
+  GuardLevel,
+  MediaTrack,
+  OverlaySkin,
+  SearchResultItem,
+  SearchSourceFilter,
+} from '../types';
 import {
   buildModeUrl,
   formatDuration,
@@ -44,31 +53,36 @@ import {
   formatPlayCount,
   formatSourceLabel,
   formatTimeClock,
+  formatVersionTagLabel,
+  isRetiredSource,
 } from '../utils/format';
 import {
   clampInt,
   getPresetOverlayDimensions,
   resolveOverlayLayout,
 } from '../utils/overlayLayout';
-import { AccountsPanel, PortabilityPanel, UpdaterPanel } from './AccountAndPortabilityPanels';
+import { AccountsPanel, UpdaterPanel } from './AccountAndPortabilityPanels';
 import { CoverArt } from './CoverArt';
 import { DesktopTitleBar } from './DesktopTitleBar';
+import { FoliaStagePanel } from './FoliaStagePanel';
 import { MediaPlayerEngine } from './MediaPlayerEngine';
 import { ObsOverlayPreviewStage } from './ObsOverlayView';
+import { SystemSettingsPanel } from './SystemSettingsPanel';
 
 type ConsoleTab =
   | 'console'
   | 'search'
   | 'danmaku'
+  | 'folia'
   | 'overlay'
   | 'accounts'
-  | 'portability'
+  | 'settings'
   | 'updater';
 
 interface StudioConsoleProps {
   roomCode: string;
   initialHostToken?: string;
-  onSwitchRoom: (nextCode: string, nextHostToken?: string) => void;
+  onSwitchRoom?: (nextCode: string, nextHostToken?: string) => void;
   darkMode: boolean;
   onToggleDarkMode: () => void;
 }
@@ -77,16 +91,16 @@ const NAV_ITEMS: Array<{ id: ConsoleTab; label: string; icon: typeof ListMusic }
   { id: 'console', label: '播控与队列', icon: ListMusic },
   { id: 'search', label: '聚合点歌库', icon: Search },
   { id: 'danmaku', label: '弹幕与规则', icon: SlidersHorizontal },
+  { id: 'folia', label: 'Folia 舞台', icon: Sparkles },
   { id: 'overlay', label: 'OBS 透明组件', icon: Layers },
   { id: 'accounts', label: '账号与音源', icon: UserCheck },
-  { id: 'portability', label: '多端互联', icon: Share2 },
+  { id: 'settings', label: '系统设置', icon: Settings },
   { id: 'updater', label: '检测更新', icon: ArrowUpCircle },
 ];
 
 export function StudioConsole({
   roomCode,
   initialHostToken,
-  onSwitchRoom,
   darkMode,
   onToggleDarkMode,
 }: StudioConsoleProps) {
@@ -121,6 +135,14 @@ export function StudioConsole({
   const [idleImportNotice, setIdleImportNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [passcodePrompt, setPasscodePrompt] = useState('');
   const [copiedObs, setCopiedObs] = useState(false);
+  const [foliaEnqueuePrompt, setFoliaEnqueuePrompt] = useState<string>('');
+  const [rematchTarget, setRematchTarget] = useState<{
+    listType: 'queue' | 'idle';
+    track: MediaTrack;
+  } | null>(null);
+  const [rematchQuery, setRematchQuery] = useState('');
+  const [rematchResults, setRematchResults] = useState<SearchResultItem[]>([]);
+  const [rematchLoading, setRematchLoading] = useState(false);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -134,11 +156,21 @@ export function StudioConsole({
   stateRef.current = state;
 
   useEffect(() => {
-    const enabled = state?.rules.enabledSources;
-    if (searchSource !== 'auto' && enabled?.length && !enabled.includes(searchSource)) {
+    const enabledLocal = state?.rules.enabledLocalSources || [];
+    const biliMode = state?.rules.bilibiliSourceMode || 'aggregate_and_fallback';
+    if (searchSource === 'netease' && !enabledLocal.includes('netease')) {
+      setSearchSource('auto');
+    } else if (searchSource === 'qqmusic' && !enabledLocal.includes('qqmusic')) {
+      setSearchSource('auto');
+    } else if (
+      (searchSource === 'bilibili' ||
+        searchSource === 'bilibili_video' ||
+        searchSource === 'bilibili_audio') &&
+      (!enabledLocal.includes('bilibili') || biliMode !== 'aggregate_and_fallback')
+    ) {
       setSearchSource('auto');
     }
-  }, [searchSource, state?.rules.enabledSources]);
+  }, [searchSource, state?.rules.enabledLocalSources, state?.rules.bilibiliSourceMode]);
 
   const handleDesktopCommand = useCallback(
     (cmd: DesktopPlaybackCommand) => {
@@ -252,6 +284,14 @@ export function StudioConsole({
   };
 
   const handleEnqueue = async (item: SearchResultItem, pin = false) => {
+    if (item.source === 'folia' && !state?.foliaBridge.takeoverMode) {
+      setFoliaEnqueuePrompt(
+        `《${item.title}》是 Folia 专属曲目，当前处于本地播放模式。请先前往「Folia 舞台」手动开启「由 Folia 接管播放」后再点播（系统不会私自切换音频输出通道）。`,
+      );
+      notify('Folia 专属曲目需开启「Folia 接管播放」后方可播放');
+      return;
+    }
+    setFoliaEnqueuePrompt('');
     try {
       const res = await sync.enqueueTrack(item, {
         requesterName: '主播点歌',
@@ -261,6 +301,53 @@ export function StudioConsole({
       notify(res.message);
     } catch (err) {
       notify(err instanceof Error ? err.message : '点歌失败');
+    }
+  };
+
+  const openRematchModal = async (listType: 'queue' | 'idle', track: MediaTrack) => {
+    const defaultQuery = `${track.title} ${track.artist || ''}`.trim();
+    setRematchTarget({ listType, track });
+    setRematchQuery(defaultQuery);
+    setRematchResults([]);
+    setRematchLoading(true);
+    try {
+      const preferred: SearchSourceFilter =
+        state?.foliaBridge.takeoverMode && state?.foliaBridge.enabled ? 'folia' : 'auto';
+      const list = await sync.searchTracks(defaultQuery, preferred);
+      setRematchResults(list);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '搜索替代曲目失败');
+    } finally {
+      setRematchLoading(false);
+    }
+  };
+
+  const runRematchSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = rematchQuery.trim();
+    if (!q) return;
+    setRematchLoading(true);
+    try {
+      const preferred: SearchSourceFilter =
+        state?.foliaBridge.takeoverMode && state?.foliaBridge.enabled ? 'folia' : 'auto';
+      const list = await sync.searchTracks(q, preferred);
+      setRematchResults(list);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '搜索替代曲目失败');
+    } finally {
+      setRematchLoading(false);
+    }
+  };
+
+  const applyRematchCandidate = async (candidate: SearchResultItem) => {
+    if (!rematchTarget) return;
+    try {
+      await sync.rematchTrack(rematchTarget.listType, rematchTarget.track.id, candidate);
+      notify(`已将《${rematchTarget.track.title}》重新匹配至 ${formatSourceLabel(candidate.source)}`);
+      setRematchTarget(null);
+      setRematchResults([]);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '重新匹配失败');
     }
   };
 
@@ -357,17 +444,30 @@ export function StudioConsole({
     }
   };
 
+  const handleUnlockAndMigrateLocal = async () => {
+    if (!passcodePrompt.trim()) {
+      notify('请先输入原有的主控口令或 B站身份码');
+      return;
+    }
+    try {
+      await sync.migrateLockedRoomToLocal(passcodePrompt.trim());
+      setPasscodePrompt('');
+      notify('已验证并迁移为无锁定的本地工作区');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '验证失败，无法迁移为本地工作区');
+    }
+  };
+
   const activeNavTitle = NAV_ITEMS.find((n) => n.id === activeTab)?.label || '播控与队列';
   const liveConnected = Boolean(state?.liveBridge.connected);
   const liveAnchorName = state?.liveBridge.anchorName?.trim() || '';
   const liveRoomTitle = state?.liveBridge.roomTitle?.trim() || '';
-  const liveAnchorUid = state?.liveBridge.anchorUid?.trim() || '';
   const headerRoomLabel = liveConnected
     ? [liveAnchorName, liveRoomTitle].filter(Boolean).join(' · ') || state?.roomName || '直播间'
-    : state?.roomName || '直播间';
-  const headerRoomId = liveConnected
-    ? liveAnchorUid || state?.liveBridge.bilibiliRoomId || roomCode
-    : roomCode;
+    : state?.roomName || '本地桌面直播台';
+  const headerRoomId = liveConnected && state?.liveBridge.bilibiliRoomId
+    ? `直播间 ${state.liveBridge.bilibiliRoomId}`
+    : `工作区 ${roomCode}`;
 
   return (
     <div
@@ -435,14 +535,8 @@ export function StudioConsole({
           })}
         </nav>
 
-        {/* Real Connection Summary in Sidebar Footer */}
+        {/* Real Desktop Status Summary in Sidebar Footer */}
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs text-slate-500 dark:text-slate-400">
-          <div className="flex items-center justify-between">
-            <span>同步通道</span>
-            <span className={sync.wsConnected ? 'text-emerald-600 dark:text-emerald-400 font-medium' : 'text-amber-600'}>
-              {sync.wsConnected ? 'WebSocket 已连接' : '重连中'}
-            </span>
-          </div>
           <div className="flex items-center justify-between">
             <span>直播弹幕</span>
             <span className={state?.liveBridge.connected ? 'text-emerald-600 dark:text-emerald-400 font-medium' : ''}>
@@ -450,15 +544,35 @@ export function StudioConsole({
             </span>
           </div>
           <div className="flex items-center justify-between">
-            <span>在线设备</span>
-            <span className="font-mono tabular-nums">{state?.devices.length || 1} 台</span>
+            <span>OBS 透明源</span>
+            <span
+              className={
+                (state?.obsOverlayCount || 0) > 0
+                  ? 'text-emerald-600 dark:text-emerald-400 font-medium font-mono tabular-nums'
+                  : 'font-mono tabular-nums'
+              }
+            >
+              {(state?.obsOverlayCount || 0) > 0 ? `已连接 (${state?.obsOverlayCount})` : '未连接'}
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span>音频输出</span>
+            <span
+              className={
+                state?.foliaBridge.takeoverMode
+                  ? 'text-violet-600 dark:text-violet-400 font-medium'
+                  : 'text-slate-700 dark:text-slate-300'
+              }
+            >
+              {state?.foliaBridge.takeoverMode ? 'Folia 接管' : '本地直连'}
+            </span>
           </div>
         </div>
       </aside>
 
       {/* Main Content Shell */}
       <div className={`flex-1 min-w-0 flex flex-col ${desktop.isDesktop ? 'overflow-y-auto' : ''}`}>
-        {/* Clean 3-Zone Top Bar */}
+        {/* Clean Top Bar */}
         <header className="h-16 px-4 sm:px-6 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 sticky top-0 z-20">
           <div className="flex items-center gap-2 text-sm min-w-0">
             <img
@@ -485,14 +599,12 @@ export function StudioConsole({
             <span
               className="hidden sm:inline text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0"
               title={
-                liveConnected && liveAnchorUid
-                  ? `主播 ID：${liveAnchorUid}（直播间 ${state?.liveBridge.bilibiliRoomId}）`
-                  : state?.identityBound
-                    ? `B站身份码专属私密房间：${roomCode}`
-                    : `本机临时私密房间：${roomCode}`
+                liveConnected
+                  ? `B站直播间号：${state?.liveBridge.bilibiliRoomId}`
+                  : `本地桌面工作区标识：${roomCode}`
               }
             >
-              房间 {headerRoomId}
+              {headerRoomId}
             </span>
           </div>
 
@@ -505,13 +617,6 @@ export function StudioConsole({
               title={darkMode ? '切换浅色主题' : '切换深色主题'}
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('portability')}
-              className="px-4 py-2 text-xs font-medium rounded-lg bg-rose-600 text-white hover:bg-rose-700 transition-colors whitespace-nowrap shrink-0"
-            >
-              多端同步与 OBS
             </button>
           </div>
         </header>
@@ -567,6 +672,13 @@ export function StudioConsole({
                 >
                   解锁
                 </button>
+                <button
+                  type="button"
+                  onClick={() => void handleUnlockAndMigrateLocal()}
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-800 dark:text-amber-200 hover:bg-amber-100/60 dark:hover:bg-amber-950/60 whitespace-nowrap"
+                >
+                  解锁并迁移为本地工作区
+                </button>
               </div>
             </form>
           )}
@@ -588,11 +700,12 @@ export function StudioConsole({
               {/* Persistent Unified Audio/Video Media Player Engine (stays mounted across all tabs) */}
               <MediaPlayerEngine
                 playback={state.playback}
-                autoVipFallback={state.rules.autoVipFallback}
+                foliaTakeoverMode={state.foliaBridge.takeoverMode}
                 compact={activeTab !== 'console'}
                 onExpandConsole={() => setActiveTab('console')}
                 onUpdatePlayback={sync.updatePlayback}
-                onFallbackToBilibili={sync.fallbackPlaybackToBilibili}
+                onReportLocalError={sync.reportLocalPlaybackError}
+                onRetryTrack={sync.retryCurrentTrack}
                 onNext={() => sync.queueAction('next')}
                 onProgressSync={sync.sendPlaybackProgress}
               />
@@ -619,21 +732,25 @@ export function StudioConsole({
                       <div className="text-sm font-semibold mt-1.5 truncate">
                         {state.liveBridge.connected
                           ? `已连接 · ${state.liveBridge.bilibiliRoomId}`
-                          : '未连接（点击弹幕页接入）'}
+                          : '未连接（前往弹幕页接入）'}
                       </div>
                     </div>
                     <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3.5">
-                      <div className="text-xs text-slate-500 dark:text-slate-400">账号登录态</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">OBS 透明源</div>
+                      <div className="text-sm font-semibold mt-1.5 truncate font-mono tabular-nums">
+                        {state.obsOverlayCount > 0
+                          ? `已连接 · ${state.obsOverlayCount} 个源`
+                          : '未连接（0 个源）'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3.5">
+                      <div className="text-xs text-slate-500 dark:text-slate-400">播放输出与 Folia</div>
                       <div className="text-sm font-semibold mt-1.5 truncate">
-                        {state.accounts.bilibili.loggedIn ? 'B站已登' : 'B站游客'} ·{' '}
-                        {state.accounts.netease.loggedIn ? '网易云已登' : '网易云免登'}
-                      </div>
-                    </div>
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3.5">
-                      <div className="text-xs text-slate-500 dark:text-slate-400">同步在线终端</div>
-                      <div className="text-xl font-semibold font-mono tabular-nums mt-1">
-                        {state.devices.length}
-                        <span className="text-xs font-normal text-slate-400 ml-1">台设备</span>
+                        {state.foliaBridge.takeoverMode
+                          ? state.foliaBridge.connected
+                            ? 'Folia 接管 · 已连通'
+                            : 'Folia 接管 · 待恢复'
+                          : '本地直连输出'}
                       </div>
                     </div>
                   </div>
@@ -647,7 +764,7 @@ export function StudioConsole({
                           <div>
                             <h3 className="text-sm font-semibold">实时待播队列</h3>
                             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                              弹幕点歌、观众网页点歌与副屏插队均在此实时汇聚
+                              直播弹幕点歌与本地点歌库添加均在此实时汇聚
                             </p>
                           </div>
                           <div className="flex items-center gap-2">
@@ -718,38 +835,63 @@ export function StudioConsole({
                                       )}
                                       {item.title}
                                     </p>
-                                    <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                                      <span className="truncate max-w-[160px]">{item.artist}</span>
-                                      <span aria-hidden="true">·</span>
-                                      <span>{formatSourceLabel(item.source)}</span>
-                                      <span aria-hidden="true">·</span>
-                                      <span className="font-mono tabular-nums">
-                                        {formatDuration(item.durationSec)}
-                                      </span>
-                                      <span aria-hidden="true">·</span>
-                                      <span>
-                                        点歌：{item.requesterName}
-                                        {formatGuardLabel(item.guardLevel)
-                                          ? ` (${formatGuardLabel(item.guardLevel)})`
-                                          : ''}
-                                      </span>
+                                      <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                        <span className="truncate max-w-[160px]">{item.artist}</span>
+                                        <span aria-hidden="true">·</span>
+                                        <span>{formatSourceLabel(item.source)}</span>
+                                        {(item.retiredSource || isRetiredSource(item.source)) && (
+                                          <>
+                                            <span aria-hidden="true">·</span>
+                                            <span className="text-amber-600 dark:text-amber-400 font-medium">
+                                              音源已下架，可重新匹配
+                                            </span>
+                                          </>
+                                        )}
+                                        {item.foliaProvider && (
+                                          <>
+                                            <span aria-hidden="true">·</span>
+                                            <span className="font-mono text-[11px] text-violet-600 dark:text-violet-400">
+                                              {item.foliaProvider}
+                                            </span>
+                                          </>
+                                        )}
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-mono tabular-nums">
+                                          {formatDuration(item.durationSec)}
+                                        </span>
+                                        <span aria-hidden="true">·</span>
+                                        <span>
+                                          点歌：{item.requesterName}
+                                          {formatGuardLabel(item.guardLevel)
+                                            ? ` (${formatGuardLabel(item.guardLevel)})`
+                                            : ''}
+                                        </span>
+                                      </div>
                                     </div>
                                   </div>
-                                </div>
 
-                                <div className="flex items-center gap-1 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void sync
-                                        .queueAction('playNow', item.id)
-                                        .catch((e) => notify(e.message))
-                                    }
-                                    className="p-2 rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700"
-                                    title="立即播放"
-                                  >
-                                    <Play className="w-3.5 h-3.5" />
-                                  </button>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {(item.retiredSource || isRetiredSource(item.source)) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void openRematchModal('queue', item)}
+                                        className="px-2 py-1 text-[11px] font-medium rounded-md border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 whitespace-nowrap mr-1"
+                                      >
+                                        重新匹配
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void sync
+                                          .queueAction('playNow', item.id)
+                                          .catch((e) => notify(e.message))
+                                      }
+                                      className="p-2 rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700"
+                                      title="立即播放"
+                                    >
+                                      <Play className="w-3.5 h-3.5" />
+                                    </button>
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -879,7 +1021,7 @@ export function StudioConsole({
                                 type="text"
                                 value={idleImportUrl}
                                 onChange={(e) => setIdleImportUrl(e.target.value)}
-                                placeholder="粘贴网易云、QQ音乐、酷狗歌单链接，或 B站收藏夹 / 合集 / 分享文案..."
+                                placeholder="粘贴网易云、QQ音乐歌单链接，或 B站收藏夹 / 合集 / 分享文案..."
                                 className="flex-1 min-w-0 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-rose-500/30"
                               />
                               <button
@@ -937,7 +1079,7 @@ export function StudioConsole({
                             </div>
 
                             <p className="text-[11px] text-slate-400 dark:text-slate-500 leading-relaxed">
-                              支持平台：网易云音乐歌单、QQ音乐歌单、酷狗歌单、B站收藏夹 / 视频合集 / 音频歌单（支持 App 分享短链；私密歌单将自动使用已登录账号读取）。
+                              支持平台：网易云音乐歌单、QQ音乐歌单、B站收藏夹 / 视频合集 / 音频歌单（支持 App 分享短链；私密歌单将自动使用已登录账号读取）。
                             </p>
 
                             {idleImportNotice && (
@@ -1016,14 +1158,28 @@ export function StudioConsole({
                                       source={track.source}
                                       className="w-9 h-9"
                                     />
-                                    <div className="min-w-0">
-                                      <p className="text-sm font-medium truncate">{track.title}</p>
-                                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                                        {track.artist} · {formatSourceLabel(track.source)}
-                                      </p>
+                                      <div className="min-w-0">
+                                        <p className="text-sm font-medium truncate">{track.title}</p>
+                                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                          {track.artist} · {formatSourceLabel(track.source)}
+                                          {(track.retiredSource || isRetiredSource(track.source)) && (
+                                            <span className="text-amber-600 dark:text-amber-400 ml-1.5">
+                                              · 音源已下架，可重新匹配
+                                            </span>
+                                          )}
+                                        </p>
+                                      </div>
                                     </div>
-                                  </div>
-                                  <div className="flex items-center gap-1 shrink-0">
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      {(track.retiredSource || isRetiredSource(track.source)) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => void openRematchModal('idle', track)}
+                                          className="px-2 py-1 text-[11px] font-medium rounded-md border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 whitespace-nowrap mr-1"
+                                        >
+                                          重新匹配
+                                        </button>
+                                      )}
                                     <button
                                       type="button"
                                       disabled={idx === 0}
@@ -1166,10 +1322,10 @@ export function StudioConsole({
                           <span>·</span>
                           <button
                             type="button"
-                            onClick={() => setTestCmd('点歌 酷狗 起风了')}
+                            onClick={() => setTestCmd('点歌 B站 起风了')}
                             className="hover:text-slate-900 dark:hover:text-slate-200 underline underline-offset-2"
                           >
-                            点歌 酷狗 起风了
+                            点歌 B站 起风了
                           </button>
                           <span>·</span>
                           <button
@@ -1228,43 +1384,116 @@ export function StudioConsole({
                       <div>
                         <h2 className="text-base font-semibold">多音源聚合检索与链接解析</h2>
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                          整合网易云、QQ音乐、酷狗音乐、B站音视频（BV/av/au）、本机 Folia 舞台曲库及外部音视频直链
+                          按音源优先级并发检索网易云、QQ音乐与哔哩哔哩（支持 BV/av/au 与直链）；Folia 专属曲库在右侧独立标签页中检索
                         </p>
                       </div>
-                      <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 w-fit">
-                        {(
-                          [
-                            ['auto', '智能聚合'],
-                            ['netease', '网易云'],
-                            ['qqmusic', 'QQ音乐'],
-                            ['kugou', '酷狗音乐'],
-                            ['bilibili_video', 'B站视频 / BV'],
-                            ['bilibili_audio', 'B站音频'],
-                            ['folia', 'Folia 舞台'],
-                          ] as Array<[SearchSourceFilter, string]>
-                        )
-                          .filter(
-                            ([key]) =>
-                              key === 'auto' ||
-                              !state.rules.enabledSources?.length ||
-                              state.rules.enabledSources.includes(key),
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 w-fit">
+                          {(
+                            [
+                              ['auto', '智能聚合'],
+                              ['netease', '网易云'],
+                              ['qqmusic', 'QQ音乐'],
+                              ['bilibili', '哔哩哔哩'],
+                            ] as Array<[SearchSourceFilter, string]>
                           )
-                          .map(([key, label]) => (
-                            <button
-                              key={key}
-                              type="button"
-                              onClick={() => setSearchSource(key)}
-                              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                                searchSource === key
-                                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                              }`}
-                            >
-                              {label}
-                            </button>
-                          ))}
+                            .filter(([key]) => {
+                              if (key === 'auto') return true;
+                              const enabledLocal = state.rules.enabledLocalSources || [];
+                              if (key === 'bilibili') {
+                                return (
+                                  enabledLocal.includes('bilibili') &&
+                                  state.rules.bilibiliSourceMode === 'aggregate_and_fallback'
+                                );
+                              }
+                              return enabledLocal.includes(key as 'netease' | 'qqmusic');
+                            })
+                            .map(([key, label]) => (
+                              <button
+                                key={key}
+                                type="button"
+                                onClick={() => setSearchSource(key)}
+                                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                                  searchSource === key
+                                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                        </div>
+
+                        <div className="p-1 rounded-lg bg-violet-50 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800/70">
+                          <button
+                            type="button"
+                            onClick={() => setSearchSource('folia')}
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                              searchSource === 'folia'
+                                ? 'bg-violet-600 text-white shadow-xs'
+                                : 'text-violet-700 dark:text-violet-300 hover:bg-violet-100/70 dark:hover:bg-violet-900/40'
+                            }`}
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            Folia 专属
+                          </button>
+                        </div>
                       </div>
                     </div>
+
+                    {searchSource === 'auto' && state.rules.enabledLocalSources.length === 0 && (
+                      <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/35 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+                        <span className="inline-flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4 shrink-0" />
+                          暂无本地音源：当前未启用任何本地平台，聚合检索将返回空列表。
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('accounts')}
+                          className="font-medium underline underline-offset-2 whitespace-nowrap"
+                        >
+                          前往账号与音源开启
+                        </button>
+                      </div>
+                    )}
+
+                    {searchSource === 'folia' && !state.foliaBridge.enabled && (
+                      <div className="rounded-lg border border-violet-300 dark:border-violet-800 bg-violet-50/70 dark:bg-violet-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-violet-800 dark:text-violet-200">
+                        <span>尚未开启 Folia Stage 连接，请先前往「Folia 舞台」连接本机 Folia。</span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('folia')}
+                          className="font-medium underline underline-offset-2 whitespace-nowrap"
+                        >
+                          前往 Folia 舞台
+                        </button>
+                      </div>
+                    )}
+
+                    {foliaEnqueuePrompt && (
+                      <div className="rounded-lg border border-violet-300 dark:border-violet-800 bg-violet-50/80 dark:bg-violet-950/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-violet-900 dark:text-violet-200">
+                        <span>{foliaEnqueuePrompt}</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFoliaEnqueuePrompt('');
+                              setActiveTab('folia');
+                            }}
+                            className="px-2.5 py-1 rounded-md bg-violet-600 text-white font-medium hover:bg-violet-700 whitespace-nowrap"
+                          >
+                            前往 Folia 舞台开启接管
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setFoliaEnqueuePrompt('')}
+                            className="text-violet-600 dark:text-violet-300 hover:underline"
+                          >
+                            关闭
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     <form onSubmit={handleSearch} className="flex gap-2.5">
                       <div className="relative flex-1">
@@ -1317,86 +1546,114 @@ export function StudioConsole({
                       <div className="py-16 text-center text-sm text-slate-500 dark:text-slate-400">
                         {searching
                           ? '正在向多音源曲库检索实时结果...'
-                          : '输入关键词或粘贴 BV 号 / QQ / 网易云链接开始点歌'}
+                          : searchSource === 'auto' && state.rules.enabledLocalSources.length === 0
+                            ? '暂无本地音源，请先在「账号与音源」启用至少一个本地平台，或切换至「Folia 专属」标签'
+                            : '输入关键词或粘贴 BV 号 / QQ / 网易云链接开始点歌'}
                       </div>
                     ) : (
                       <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {searchResults.map((item) => (
-                          <div
-                            key={`${item.source}-${item.sourceId}`}
-                            className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
-                          >
-                            <div className="flex items-center gap-3.5 min-w-0">
-                              <CoverArt
-                                src={item.coverUrl}
-                                alt={item.title}
-                                source={item.source}
-                                className="w-12 h-12"
-                              />
-                              <div className="min-w-0">
-                                <p className="text-sm font-medium truncate">{item.title}</p>
-                                <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                                  <span className="truncate max-w-[180px]">{item.artist}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{formatSourceLabel(item.source)}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-mono tabular-nums">
-                                    {formatDuration(item.durationSec)}
-                                  </span>
-                                  {item.bvid && (
-                                    <>
-                                      <span aria-hidden="true">·</span>
-                                      <span className="font-mono">{item.bvid}</span>
-                                    </>
-                                  )}
-                                  {item.playCount ? (
-                                    <>
-                                      <span aria-hidden="true">·</span>
-                                      <span>{formatPlayCount(item.playCount)}</span>
-                                    </>
-                                  ) : null}
-                                  {item.isVip && (
-                                    <>
-                                      <span aria-hidden="true">·</span>
-                                      <span className="text-amber-600 dark:text-amber-400">
-                                        VIP曲目（播放时自动匹配B站替补源）
+                        {searchResults.map((item) => {
+                          const versionLabel = formatVersionTagLabel(item.versionTag);
+                          return (
+                            <div
+                              key={`${item.source}-${item.foliaProvider || ''}-${item.sourceId}`}
+                              className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                            >
+                              <div className="flex items-center gap-3.5 min-w-0">
+                                <CoverArt
+                                  src={item.coverUrl}
+                                  alt={item.title}
+                                  source={item.source}
+                                  className="w-12 h-12"
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <p className="text-sm font-medium truncate">{item.title}</p>
+                                    {versionLabel && (
+                                      <span className="text-[11px] font-medium text-sky-600 dark:text-sky-400 shrink-0">
+                                        [{versionLabel}]
                                       </span>
-                                    </>
-                                  )}
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                    <span className="truncate max-w-[180px]">{item.artist}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{formatSourceLabel(item.source)}</span>
+                                    {item.mergedSources && item.mergedSources.length > 1 && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="text-emerald-600 dark:text-emerald-400">
+                                          多源：{item.mergedSources.map((s) => formatSourceLabel(s)).join(' / ')}
+                                        </span>
+                                      </>
+                                    )}
+                                    {item.foliaProvider && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-mono text-[11px] text-violet-600 dark:text-violet-400">
+                                          {item.foliaProvider}
+                                        </span>
+                                      </>
+                                    )}
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums">
+                                      {formatDuration(item.durationSec)}
+                                    </span>
+                                    {item.bvid && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-mono">{item.bvid}</span>
+                                      </>
+                                    )}
+                                    {item.playCount ? (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>{formatPlayCount(item.playCount)}</span>
+                                      </>
+                                    ) : null}
+                                    {item.isVip && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="text-amber-600 dark:text-amber-400">
+                                          VIP曲目（本地模式可按优先级自动换源）
+                                        </span>
+                                      </>
+                                    )}
+                                  </div>
                                 </div>
                               </div>
-                            </div>
 
-                            <div className="flex items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void sync
-                                    .addIdleTrack(item)
-                                    .then(() => notify(`已将《${item.title}》加入空闲歌单`))
-                                    .catch((e) => notify(e.message))
-                                }
-                                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                              >
-                                加入空闲单
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleEnqueue(item, true)}
-                                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                              >
-                                置顶插队
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleEnqueue(item, false)}
-                                className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-rose-600 text-white hover:bg-rose-700 transition-colors whitespace-nowrap"
-                              >
-                                加入队列
-                              </button>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void sync
+                                      .addIdleTrack(item)
+                                      .then(() => notify(`已将《${item.title}》加入空闲歌单`))
+                                      .catch((e) => notify(e.message))
+                                  }
+                                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                                >
+                                  加入空闲单
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleEnqueue(item, true)}
+                                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                                >
+                                  置顶插队
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleEnqueue(item, false)}
+                                  className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-rose-600 text-white hover:bg-rose-700 transition-colors whitespace-nowrap"
+                                >
+                                  加入队列
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </section>
@@ -1509,40 +1766,22 @@ export function StudioConsole({
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
-                          默认优先音源
+                          当前搜索音源优先级
                         </label>
-                        <select
-                          value={state.rules.defaultSource}
-                          onChange={(e) =>
-                            void sync.updateRules({
-                              defaultSource: e.target.value as typeof state.rules.defaultSource,
-                            })
-                          }
-                          className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
-                        >
-                          {(
-                            [
-                              ['auto', '智能聚合（全平台优选）'],
-                              ['netease', '优先网易云音乐'],
-                              ['qqmusic', '优先 QQ 音乐'],
-                              ['kugou', '优先酷狗音乐'],
-                              ['bilibili_video', '优先 B站视频/音源'],
-                              ['bilibili_audio', '优先 B站音频'],
-                              ['folia', '优先 Folia 舞台曲库'],
-                            ] as Array<[SearchSourceFilter, string]>
-                          )
-                            .filter(
-                              ([key]) =>
-                                key === 'auto' ||
-                                !state.rules.enabledSources?.length ||
-                                state.rules.enabledSources.includes(key),
-                            )
-                            .map(([key, label]) => (
-                              <option key={key} value={key}>
-                                {label}
-                              </option>
-                            ))}
-                        </select>
+                        <div className="px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 flex items-center justify-between gap-2">
+                          <span className="truncate font-medium text-slate-700 dark:text-slate-300">
+                            {state.rules.sourcePriority
+                              .map((s) => formatSourceLabel(s))
+                              .join(' › ')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('accounts')}
+                            className="text-rose-600 dark:text-rose-400 hover:underline whitespace-nowrap shrink-0"
+                          >
+                            调整
+                          </button>
+                        </div>
                       </div>
                     </div>
 
@@ -1619,16 +1858,12 @@ export function StudioConsole({
                       {(
                         [
                           {
-                            key: 'autoVipFallback' as const,
-                            label: 'VIP / 受限曲目自动切换 B站匹配音源（网易云 / QQ / 酷狗通用）',
+                            key: 'allowVideoRequests' as const,
+                            label: '允许观众点播 B站视频（BV / av 号直点；独立于音频/MV 播放模式）',
                           },
                           {
                             key: 'guardPriority' as const,
                             label: '大航海（舰长 / 提督 / 总督）点歌免冷却并自动插队置顶',
-                          },
-                          {
-                            key: 'allowAudienceWebRequest' as const,
-                            label: '开放观众网页自助点歌页（关闭后仅限直播弹幕点歌）',
                           },
                           {
                             key: 'allowRequesterSkip' as const,
@@ -1769,7 +2004,22 @@ export function StudioConsole({
               )}
 
               {/* ========================================== */}
-              {/* TAB 4: OBS TRANSPARENT OVERLAY STUDIO      */}
+              {/* TAB 4: FOLIA STAGE INTEGRATION             */}
+              {/* ========================================== */}
+              {activeTab === 'folia' && (
+                <FoliaStagePanel
+                  roomState={state}
+                  onSaveFoliaConfig={sync.saveFoliaConfig}
+                  onAutoDetectFolia={sync.autoDetectFolia}
+                  onTestFolia={sync.testFoliaConnection}
+                  onRetryFailedTrack={sync.retryFailedTrack}
+                  onClearFailedTracks={sync.clearFailedTracks}
+                  onNotify={notify}
+                />
+              )}
+
+              {/* ========================================== */}
+              {/* TAB 5: OBS TRANSPARENT OVERLAY STUDIO      */}
               {/* ========================================== */}
               {activeTab === 'overlay' && (
                 <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
@@ -2292,7 +2542,7 @@ export function StudioConsole({
               )}
 
               {/* ========================================== */}
-              {/* TAB 5: ACCOUNTS & SOURCES                  */}
+              {/* TAB 6: ACCOUNTS & SOURCES                  */}
               {/* ========================================== */}
               {activeTab === 'accounts' && (
                 <AccountsPanel
@@ -2305,40 +2555,44 @@ export function StudioConsole({
                   onPollNetEaseQr={sync.pollNetEaseQr}
                   onLoginNetEaseCookie={sync.loginNetEaseCookie}
                   onLogoutNetEase={sync.logoutNetEase}
+                  onGenerateQQQr={sync.generateQQQr}
+                  onPollQQQr={sync.pollQQQr}
+                  onCancelQQQr={sync.cancelQQQr}
                   onLoginQQCookie={sync.loginQQMusicCookie}
                   onLogoutQQ={sync.logoutQQMusic}
-                  onLoginKugouCookie={sync.loginKugouCookie}
-                  onLogoutKugou={sync.logoutKugou}
-                  onSaveFoliaConfig={sync.saveFoliaConfig}
-                  onTestFolia={sync.testFoliaConnection}
+                  onVerifyAccounts={sync.verifyAccounts}
                   onUpdateRules={sync.updateRules}
                   onNotify={notify}
                 />
               )}
 
               {/* ========================================== */}
-              {/* TAB 6: MULTI-DEVICE PORTABILITY            */}
+              {/* TAB 7: SYSTEM SETTINGS                     */}
               {/* ========================================== */}
-              {activeTab === 'portability' && (
-                <PortabilityPanel
+              {activeTab === 'settings' && (
+                <SystemSettingsPanel
                   roomState={state}
                   desktopState={desktop.desktopState}
+                  darkMode={darkMode}
+                  onToggleDarkMode={onToggleDarkMode}
                   onSetAlwaysOnTop={desktop.setAlwaysOnTop}
                   onSetCloseToTray={desktop.setCloseToTray}
                   onSetGlobalHotkeys={desktop.setGlobalHotkeys}
                   onOpenDataFolder={desktop.openDataFolder}
-                  onSetPasscode={sync.setPasscode}
-                  onLogoutHost={sync.logoutHost}
-                  onBindIdentityCode={sync.bindIdentityCode}
+                  onUpdateRules={sync.updateRules}
+                  onRetryFailedTrack={sync.retryFailedTrack}
+                  onClearFailedTracks={sync.clearFailedTracks}
                   onExportConfig={sync.exportConfig}
+                  onPreviewImportConfig={sync.previewImportConfig}
                   onImportConfig={sync.importConfig}
-                  onSwitchRoom={onSwitchRoom}
+                  onMigrateLockedToLocal={sync.migrateLockedRoomToLocal}
+                  onGetDiagnostics={sync.getDiagnostics}
                   onNotify={notify}
                 />
               )}
 
               {/* ========================================== */}
-              {/* TAB 7: DESKTOP HOT-UPDATER                 */}
+              {/* TAB 8: DESKTOP HOT-UPDATER                 */}
               {/* ========================================== */}
               {activeTab === 'updater' && (
                 <UpdaterPanel
@@ -2352,6 +2606,88 @@ export function StudioConsole({
                 />
               )}
             </>
+          )}
+
+          {/* Retired Source Rematch Modal */}
+          {rematchTarget && (
+            <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+              <div className="w-full max-w-xl rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl overflow-hidden flex flex-col max-h-[82vh]">
+                <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      重新匹配曲目：{rematchTarget.track.title}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      原音源（酷狗）已下架，请从当前可用平台选择替代曲目以保留原有排序
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRematchTarget(null)}
+                    className="p-1.5 rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                    aria-label="关闭重新匹配窗口"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={(e) => void runRematchSearch(e)}
+                  className="p-4 border-b border-slate-200 dark:border-slate-800 flex gap-2"
+                >
+                  <input
+                    type="text"
+                    value={rematchQuery}
+                    onChange={(e) => setRematchQuery(e.target.value)}
+                    placeholder="输入歌名或歌手关键词重新检索..."
+                    className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                  />
+                  <button
+                    type="submit"
+                    disabled={rematchLoading}
+                    className="px-4 py-2 text-xs font-medium rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {rematchLoading ? '检索中...' : '检索'}
+                  </button>
+                </form>
+
+                <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                  {rematchLoading ? (
+                    <div className="py-10 text-center text-xs text-slate-500">
+                      正在检索可用替代曲目...
+                    </div>
+                  ) : rematchResults.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-slate-500">
+                      未找到替代曲目，请尝试修改关键词
+                    </div>
+                  ) : (
+                    rematchResults.map((cand) => (
+                      <div
+                        key={`${cand.source}-${cand.sourceId}`}
+                        className="px-4 py-3 flex items-center justify-between gap-3 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {cand.title}
+                          </p>
+                          <p className="text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                            {cand.artist} · {formatSourceLabel(cand.source)} ·{' '}
+                            {formatDuration(cand.durationSec)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void applyRematchCandidate(cand)}
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 whitespace-nowrap shrink-0"
+                        >
+                          替换为该源
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
           )}
         </main>
       </div>
