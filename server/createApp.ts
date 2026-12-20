@@ -43,7 +43,50 @@ export interface SyncBeatAppBundle {
 export function createSyncBeatApp(options?: RoomManagerOptions): SyncBeatAppBundle {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '1mb' }));
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    const isProd = process.env.NODE_ENV === 'production';
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    if (isProd) {
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+      res.setHeader(
+        'Content-Security-Policy',
+        [
+          "default-src 'self'",
+          "script-src 'self'",
+          "style-src 'self' 'unsafe-inline'",
+          "img-src 'self' data: blob: https: http:",
+          "media-src 'self' blob: https: http:",
+          "connect-src 'self' ws: wss:",
+          'frame-src https://player.bilibili.com',
+          "font-src 'self' data:",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'self'",
+        ].join('; '),
+      );
+    } else {
+      res.setHeader(
+        'Content-Security-Policy',
+        [
+          "default-src 'self'",
+          "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+          "style-src 'self' 'unsafe-inline'",
+          "img-src 'self' data: blob: https: http:",
+          "media-src 'self' blob: https: http:",
+          "connect-src 'self' ws: wss:",
+          'frame-src https://player.bilibili.com',
+          "font-src 'self' data:",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'self'",
+        ].join('; '),
+      );
+    }
+    next();
+  });
+  app.use(express.json({ limit: '2mb' }));
 
   const roomManager = new RoomManager(options);
   ensureUserSkinModsFolder();
@@ -534,7 +577,8 @@ export function createSyncBeatApp(options?: RoomManagerOptions): SyncBeatAppBund
 
     try {
       const authCtx = roomManager.getProviderAuthContext(code);
-      const imported = await importPlaylistFromUrl(rawUrl, authCtx, limit);
+      const bilibiliMode = roomManager.getRoomState(code).rules.bilibiliSourceMode;
+      const imported = await importPlaylistFromUrl(rawUrl, authCtx, limit, { bilibiliMode });
       if (imported.tracks.length === 0) {
         res.status(400).json({ error: '歌单内暂无可导入的有效曲目' });
         return;
@@ -595,11 +639,11 @@ export function createSyncBeatApp(options?: RoomManagerOptions): SyncBeatAppBund
     res.json(preview);
   });
 
-  app.post('/api/rooms/:roomCode/import', (req, res) => {
+  app.post('/api/rooms/:roomCode/import', async (req, res) => {
     const code = requireHost(req, res);
     if (!code) return;
     try {
-      const state = roomManager.importPortableConfig(code, req.body || {});
+      const state = await roomManager.importPortableConfig(code, req.body || {});
       res.json(state);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : '导入配置失败' });

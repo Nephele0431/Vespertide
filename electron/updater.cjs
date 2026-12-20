@@ -13,6 +13,38 @@ const EOCD_SIG = 0x06054b50;
 const CD_SIG = 0x02014b50;
 const LFH_SIG = 0x04034b50;
 
+function getManifestSigningPayload(manifest) {
+  return JSON.stringify({
+    version: String(manifest?.version || ''),
+    minShellVersion: String(manifest?.minShellVersion || '1.0.0'),
+    bundleFile: String(manifest?.bundleFile || ''),
+    bundleSha256: String(manifest?.bundleSha256 || '').toLowerCase(),
+    bundleSize: Number(manifest?.bundleSize || 0),
+    publishedAt: String(manifest?.publishedAt || ''),
+  });
+}
+
+function verifyManifestSignature(manifest, publicKeyPem) {
+  const keyPem = String(publicKeyPem || process.env.SYNCBEAT_MANIFEST_PUBLIC_KEY_PEM || '').trim();
+  if (!keyPem) {
+    return { ok: true, skipped: true };
+  }
+  if (!manifest || manifest.signatureAlg !== 'ed25519' || typeof manifest.signature !== 'string' || !manifest.signature.trim()) {
+    return { ok: false, error: '热更新清单缺少必需的 Ed25519 数字签名，已中止更新' };
+  }
+  try {
+    const payload = Buffer.from(getManifestSigningPayload(manifest), 'utf8');
+    const sigBuf = Buffer.from(manifest.signature.trim(), 'base64');
+    const verified = crypto.verify(null, payload, keyPem, sigBuf);
+    if (!verified) {
+      return { ok: false, error: '热更新清单 Ed25519 签名校验失败，清单可能已被篡改' };
+    }
+    return { ok: true, skipped: false };
+  } catch {
+    return { ok: false, error: '热更新清单 Ed25519 签名校验异常，已中止更新' };
+  }
+}
+
 function parseSemver(ver) {
   const clean = String(ver || '0.0.0').trim().replace(/^v/i, '').split('-')[0];
   const parts = clean.split('.').map((n) => Math.max(0, parseInt(n, 10) || 0));
@@ -402,13 +434,23 @@ async function fetchManifestWithFallback(githubRepo, mirrorPrefix) {
   throw lastError || new Error('无法获取最新版本信息');
 }
 
-async function checkForHotUpdate({ githubRepo, mirrorPrefix, currentAppVersion, shellVersion }) {
+async function checkForHotUpdate({
+  githubRepo,
+  mirrorPrefix,
+  currentAppVersion,
+  shellVersion,
+  manifestPublicKeyPem,
+}) {
   const repo = String(githubRepo || '').trim();
   if (!VALID_GITHUB_REPO.test(repo)) {
     throw new Error('请先填写有效的 GitHub 仓库路径（格式：用户名/仓库名）');
   }
 
   const { manifest, usedMirror } = await fetchManifestWithFallback(repo, mirrorPrefix);
+  const sigCheck = verifyManifestSignature(manifest, manifestPublicKeyPem);
+  if (!sigCheck.ok) {
+    throw new Error(sigCheck.error || '热更新清单签名校验失败');
+  }
   const latestVersion = String(manifest.version).trim().replace(/^v/i, '');
   const minShellVersion = String(manifest.minShellVersion || '1.0.0').trim().replace(/^v/i, '');
   const releasePageUrl = `https://github.com/${repo}/releases/latest`;
@@ -460,6 +502,7 @@ async function downloadAndStageHotUpdate({
   manifest,
   dataDir,
   onProgress,
+  manifestPublicKeyPem,
 }) {
   const repo = String(githubRepo || '').trim();
   if (!VALID_GITHUB_REPO.test(repo)) {
@@ -467,6 +510,10 @@ async function downloadAndStageHotUpdate({
   }
   if (!manifest || typeof manifest.bundleFile !== 'string' || !VALID_SHA256.test(manifest.bundleSha256 || '')) {
     throw new Error('热更新清单缺少有效的校验摘要');
+  }
+  const sigCheck = verifyManifestSignature(manifest, manifestPublicKeyPem);
+  if (!sigCheck.ok) {
+    throw new Error(sigCheck.error || '热更新清单签名校验失败');
   }
   const safeFileName = path.posix.basename(manifest.bundleFile);
   if (!/^[a-zA-Z0-9._-]+\.zip$/.test(safeFileName)) {
@@ -489,6 +536,10 @@ async function downloadAndStageHotUpdate({
   }
   if (!zipBuf) {
     throw lastError || new Error('下载热更新包失败');
+  }
+
+  if (Number(manifest.bundleSize || 0) > 0 && zipBuf.length !== Number(manifest.bundleSize)) {
+    throw new Error('热更新包文件大小与清单不一致，已中止安装');
   }
 
   // Verify exact SHA-256 checksum before extracting anything
@@ -529,6 +580,8 @@ module.exports = {
   VALID_GITHUB_REPO,
   compareSemver,
   sanitizeMirrorPrefix,
+  getManifestSigningPayload,
+  verifyManifestSignature,
   resolveRuntimeBundle,
   rollbackHotUpdate,
   checkForHotUpdate,

@@ -164,8 +164,13 @@ export function AccountsPanel({
   const neteasePollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const qqPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const activeQqSessionRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const biliQrSeqRef = useRef(0);
+  const neteaseQrSeqRef = useRef(0);
+  const qqQrSeqRef = useRef(0);
 
   const stopBiliPolling = () => {
+    biliQrSeqRef.current += 1;
     if (biliPollTimerRef.current) {
       clearInterval(biliPollTimerRef.current);
       biliPollTimerRef.current = null;
@@ -173,6 +178,7 @@ export function AccountsPanel({
   };
 
   const stopNetEasePolling = () => {
+    neteaseQrSeqRef.current += 1;
     if (neteasePollTimerRef.current) {
       clearInterval(neteasePollTimerRef.current);
       neteasePollTimerRef.current = null;
@@ -180,6 +186,7 @@ export function AccountsPanel({
   };
 
   const stopQQPolling = (cancelServerSession = false) => {
+    qqQrSeqRef.current += 1;
     if (qqPollTimerRef.current) {
       clearInterval(qqPollTimerRef.current);
       qqPollTimerRef.current = null;
@@ -193,20 +200,23 @@ export function AccountsPanel({
     }
   };
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       stopBiliPolling();
       stopNetEasePolling();
       stopQQPolling(true);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const startBiliQr = async () => {
     stopBiliPolling();
+    const seq = biliQrSeqRef.current;
     setBiliQrLoading(true);
     try {
       const qr = await onGenerateBiliQr();
+      if (!mountedRef.current || biliQrSeqRef.current !== seq) return;
       setBiliQr({
         qrcodeKey: qr.qrcodeKey,
         qrDataUrl: qr.qrDataUrl,
@@ -215,16 +225,21 @@ export function AccountsPanel({
       });
 
       biliPollTimerRef.current = setInterval(async () => {
+        if (!mountedRef.current || biliQrSeqRef.current !== seq) {
+          stopBiliPolling();
+          return;
+        }
         try {
           const res = await onPollBiliQr(qr.qrcodeKey);
+          if (!mountedRef.current || biliQrSeqRef.current !== seq) return;
           setBiliQr((prev) =>
-            prev
+            prev && prev.qrcodeKey === qr.qrcodeKey
               ? {
                   ...prev,
                   statusText: res.message,
                   expired: res.status === 'expired',
                 }
-              : null,
+              : prev,
           );
           if (res.status === 'confirmed') {
             stopBiliPolling();
@@ -238,17 +253,23 @@ export function AccountsPanel({
         }
       }, 2500);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '获取 B站二维码失败');
+      if (mountedRef.current && biliQrSeqRef.current === seq) {
+        onNotify(err instanceof Error ? err.message : '获取 B站二维码失败');
+      }
     } finally {
-      setBiliQrLoading(false);
+      if (mountedRef.current && biliQrSeqRef.current === seq) {
+        setBiliQrLoading(false);
+      }
     }
   };
 
   const startNetEaseQr = async () => {
     stopNetEasePolling();
+    const seq = neteaseQrSeqRef.current;
     setNeteaseQrLoading(true);
     try {
       const qr = await onGenerateNetEaseQr();
+      if (!mountedRef.current || neteaseQrSeqRef.current !== seq) return;
       setNeteaseQr({
         unikey: qr.unikey,
         qrDataUrl: qr.qrDataUrl,
@@ -257,16 +278,21 @@ export function AccountsPanel({
       });
 
       neteasePollTimerRef.current = setInterval(async () => {
+        if (!mountedRef.current || neteaseQrSeqRef.current !== seq) {
+          stopNetEasePolling();
+          return;
+        }
         try {
           const res = await onPollNetEaseQr(qr.unikey);
+          if (!mountedRef.current || neteaseQrSeqRef.current !== seq) return;
           setNeteaseQr((prev) =>
-            prev
+            prev && prev.unikey === qr.unikey
               ? {
                   ...prev,
                   statusText: res.message,
                   expired: res.status === 'expired',
                 }
-              : null,
+              : prev,
           );
           if (res.status === 'confirmed') {
             stopNetEasePolling();
@@ -280,17 +306,26 @@ export function AccountsPanel({
         }
       }, 2500);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '获取网易云二维码失败');
+      if (mountedRef.current && neteaseQrSeqRef.current === seq) {
+        onNotify(err instanceof Error ? err.message : '获取网易云二维码失败');
+      }
     } finally {
-      setNeteaseQrLoading(false);
+      if (mountedRef.current && neteaseQrSeqRef.current === seq) {
+        setNeteaseQrLoading(false);
+      }
     }
   };
 
   const startQQQr = async () => {
     stopQQPolling(true);
+    const seq = qqQrSeqRef.current;
     setQqQrLoading(true);
     try {
       const qr = await onGenerateQQQr();
+      if (!mountedRef.current || qqQrSeqRef.current !== seq) {
+        void onCancelQQQr(qr.qrSessionId).catch(() => {});
+        return;
+      }
       activeQqSessionRef.current = qr.qrSessionId;
       setQqQr({
         qrSessionId: qr.qrSessionId,
@@ -300,12 +335,15 @@ export function AccountsPanel({
       });
 
       qqPollTimerRef.current = setInterval(async () => {
-        if (activeQqSessionRef.current !== qr.qrSessionId) {
+        if (!mountedRef.current || qqQrSeqRef.current !== seq || activeQqSessionRef.current !== qr.qrSessionId) {
           stopQQPolling(false);
           return;
         }
         try {
           const res = await onPollQQQr(qr.qrSessionId);
+          if (!mountedRef.current || qqQrSeqRef.current !== seq || activeQqSessionRef.current !== qr.qrSessionId) {
+            return;
+          }
           setQqQr((prev) =>
             prev && prev.qrSessionId === qr.qrSessionId
               ? {
@@ -334,9 +372,13 @@ export function AccountsPanel({
         }
       }, 2500);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '获取 QQ 音乐二维码失败');
+      if (mountedRef.current && qqQrSeqRef.current === seq) {
+        onNotify(err instanceof Error ? err.message : '获取 QQ 音乐二维码失败');
+      }
     } finally {
-      setQqQrLoading(false);
+      if (mountedRef.current && qqQrSeqRef.current === seq) {
+        setQqQrLoading(false);
+      }
     }
   };
 

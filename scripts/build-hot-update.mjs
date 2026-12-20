@@ -152,10 +152,30 @@ function main() {
     releaseNotes,
   };
 
+  let privateKeyPem = (process.env.SYNCBEAT_MANIFEST_PRIVATE_KEY_PEM || '').trim();
+  const privateKeyFile = (process.env.SYNCBEAT_MANIFEST_PRIVATE_KEY_FILE || '').trim();
+  if (!privateKeyPem && privateKeyFile && fs.existsSync(privateKeyFile)) {
+    privateKeyPem = fs.readFileSync(privateKeyFile, 'utf8').trim();
+  }
+  if (privateKeyPem) {
+    const signingPayload = JSON.stringify({
+      version: manifest.version,
+      minShellVersion: manifest.minShellVersion,
+      bundleFile: manifest.bundleFile,
+      bundleSha256: manifest.bundleSha256.toLowerCase(),
+      bundleSize: manifest.bundleSize,
+      publishedAt: manifest.publishedAt,
+    });
+    manifest.signatureAlg = 'ed25519';
+    manifest.signature = crypto
+      .sign(null, Buffer.from(signingPayload, 'utf8'), privateKeyPem)
+      .toString('base64');
+  }
+
   fs.writeFileSync(path.join(OUT_DIR, MANIFEST_FILE), JSON.stringify(manifest, null, 2), 'utf8');
 
   console.log(
-    `[hot-update] Built ${BUNDLE_FILE} (${(zipBuf.length / 1024 / 1024).toFixed(2)} MB, ${files.length} files, v${version})`,
+    `[hot-update] Built ${BUNDLE_FILE} (${(zipBuf.length / 1024 / 1024).toFixed(2)} MB, ${files.length} files, v${version}${manifest.signature ? ', signed: ed25519' : ''})`,
   );
   console.log(`[hot-update] SHA-256: ${sha256}`);
 }

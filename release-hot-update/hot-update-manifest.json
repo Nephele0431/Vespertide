@@ -1,0 +1,9 @@
+{
+  "version": "1.2.1",
+  "minShellVersion": "1.0.0",
+  "bundleFile": "syncbeat-app-bundle.zip",
+  "bundleSha256": "0548bc0f99e1d75fda73274b8edce0127ff75cc5dd2cdb3e6488f82c4306b638",
+  "bundleSize": 5471752,
+  "publishedAt": "2026-12-20T05:34:14.894Z",
+  "releaseNotes": "Vespertide v1.2.1 轻量热更新包（含最新播控界面、内置服务与皮肤模板）"
+}

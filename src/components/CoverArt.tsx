@@ -1,7 +1,7 @@
 import { Disc3, Music2, Video } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { MediaSource } from '../types';
-import { isSafeMediaHref } from '../utils/format';
+import { isSafeImageSrc } from '../utils/format';
 
 interface CoverArtProps {
   src?: string;
@@ -26,7 +26,7 @@ export function CoverArt({
     setFailed(false);
   }, [src]);
 
-  const validSrc = isSafeMediaHref(src) && !failed ? src : '';
+  const validSrc = isSafeImageSrc(src) && !failed ? src : '';
 
   const fallbackGradient =
     source === 'bilibili_video' || source === 'bilibili_audio'

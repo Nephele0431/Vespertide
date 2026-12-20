@@ -64,6 +64,9 @@ export interface ManagedFoliaTrack {
   durationMs: number;
   startedAtMs: number;
   observedPlaying: boolean;
+  confirmed: boolean;
+  detached: boolean;
+  playbackContext?: string;
   maxObservedPositionMs: number;
   lastObservedState: FoliaPlayerState;
 }
@@ -72,6 +75,7 @@ export interface FoliaPlayerMonitorOptions {
   roomCode: string;
   onStateChange: (update: FoliaMonitorStateUpdate) => void;
   onManagedTrackEnded: (trackId: string) => void;
+  onManagedTrackDetached?: (trackId: string, foreignTrack: FoliaCurrentTrackInfo) => void;
   timePollIntervalMs?: number;
   httpFallbackPollIntervalMs?: number;
 }
@@ -117,6 +121,7 @@ export class FoliaPlayerMonitor {
   private readonly roomCode: string;
   private readonly onStateChange: (update: FoliaMonitorStateUpdate) => void;
   private readonly onManagedTrackEnded: (trackId: string) => void;
+  private readonly onManagedTrackDetached?: (trackId: string, foreignTrack: FoliaCurrentTrackInfo) => void;
   private readonly timePollIntervalMs: number;
   private readonly httpFallbackPollIntervalMs: number;
 
@@ -146,6 +151,7 @@ export class FoliaPlayerMonitor {
     this.roomCode = options.roomCode;
     this.onStateChange = options.onStateChange;
     this.onManagedTrackEnded = options.onManagedTrackEnded;
+    this.onManagedTrackDetached = options.onManagedTrackDetached;
     this.timePollIntervalMs = options.timePollIntervalMs ?? DEFAULT_TIME_POLL_MS;
     this.httpFallbackPollIntervalMs =
       options.httpFallbackPollIntervalMs ?? DEFAULT_HTTP_FALLBACK_POLL_MS;
@@ -155,16 +161,76 @@ export class FoliaPlayerMonitor {
     return this.snapshot;
   }
 
+  isActive(): boolean {
+    return this.active;
+  }
+
   isWsConnected(): boolean {
     return this.wsConnected;
   }
 
+  getAutoReconnect(): boolean {
+    return this.autoReconnect;
+  }
+
+  /**
+   * Apply autoReconnect toggle immediately to the running monitor (C05)
+   * without tearing down a healthy active WebSocket connection.
+   */
+  setAutoReconnect(enabled: boolean): void {
+    this.autoReconnect = Boolean(enabled);
+    if (!this.autoReconnect) {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (!this.wsConnected) {
+        this.stopHttpFallbackPolling();
+        if (this.connectionState === 'reconnecting') {
+          this.connected = false;
+          this.connectionState = 'unavailable';
+          this.statusMessage = 'Folia 外部播放器连接已断开（自动重连已关闭）。';
+          this.emitState();
+        }
+      }
+    } else if (
+      this.active &&
+      !this.wsConnected &&
+      this.connectionState !== 'auth_failed' &&
+      this.connectionState !== 'disabled' &&
+      !this.reconnectTimer
+    ) {
+      const seq = this.configSeq;
+      this.scheduleReconnect(seq);
+    }
+  }
+
   hasManagedTrack(): boolean {
-    return Boolean(this.managedTrack);
+    return Boolean(this.managedTrack && !this.managedTrack.detached);
   }
 
   getManagedTrack(): ManagedFoliaTrack | null {
     return this.managedTrack ? { ...this.managedTrack } : null;
+  }
+
+  isCurrentSnapshotManaged(): boolean {
+    if (!this.managedTrack || this.managedTrack.detached) return false;
+    if (!this.snapshot?.current) return false;
+    return matchesFoliaSongRef(this.snapshot.current, this.managedTrack.songRef);
+  }
+
+  notifyExternalSeek(positionMs: number): void {
+    if (!this.managedTrack || this.managedTrack.detached) return;
+    const clamped = Math.max(0, Math.round(positionMs));
+    this.managedTrack.maxObservedPositionMs = clamped;
+    if (this.snapshot) {
+      this.snapshot = {
+        ...this.snapshot,
+        positionMs: clamped,
+        sampledAtMs: Date.now(),
+        updatedAt: Date.now(),
+      };
+    }
   }
 
   setManagedTrack(track: {
@@ -173,14 +239,26 @@ export class FoliaPlayerMonitor {
     title: string;
     durationSec?: number;
     initialSnapshot?: FoliaPlayerSnapshot | null;
+    confirmed?: boolean;
   }): void {
+    const snapMatches = Boolean(
+      track.initialSnapshot?.current &&
+        matchesFoliaSongRef(track.initialSnapshot.current, track.songRef),
+    );
     const durationMs =
-      track.initialSnapshot?.durationMs && track.initialSnapshot.durationMs > 0
+      snapMatches && track.initialSnapshot?.durationMs && track.initialSnapshot.durationMs > 0
         ? track.initialSnapshot.durationMs
         : Math.max(0, Math.round((track.durationSec || 0) * 1000));
 
-    const initState = track.initialSnapshot?.playerState || 'PLAYING';
-    const initPos = track.initialSnapshot?.positionMs || 0;
+    const initState: FoliaPlayerState = snapMatches
+      ? track.initialSnapshot!.playerState
+      : 'IDLE';
+    const initPos = snapMatches ? track.initialSnapshot!.positionMs || 0 : 0;
+    const observedPlaying = snapMatches && initState === 'PLAYING';
+    const isConfirmed =
+      typeof track.confirmed === 'boolean'
+        ? track.confirmed
+        : snapMatches && (initState === 'PLAYING' || initState === 'PAUSED');
 
     this.managedTrack = {
       trackId: track.trackId,
@@ -188,7 +266,10 @@ export class FoliaPlayerMonitor {
       title: track.title,
       durationMs,
       startedAtMs: Date.now(),
-      observedPlaying: initState === 'PLAYING',
+      observedPlaying,
+      confirmed: isConfirmed,
+      detached: false,
+      playbackContext: snapMatches ? track.initialSnapshot?.playbackContext : undefined,
       maxObservedPositionMs: initPos,
       lastObservedState: initState,
     };
@@ -771,18 +852,28 @@ export class FoliaPlayerMonitor {
     next: FoliaPlayerSnapshot,
   ): void {
     const managed = this.managedTrack;
-    if (!managed) return;
+    if (!managed || managed.detached) return;
     if (this.endedFiredForTrackId === managed.trackId) return;
     if (this.baseUrl && !isFoliaInstanceOwner(this.baseUrl, this.roomCode)) return;
-    if (this.connectionState === 'auth_failed' || this.connectionState === 'unavailable') return;
+    if (
+      this.connectionState === 'auth_failed' ||
+      this.connectionState === 'unavailable' ||
+      this.connectionState === 'reconnecting'
+    ) {
+      return;
+    }
 
     const now = Date.now();
     const isSameTrack = matchesFoliaSongRef(next.current, managed.songRef);
 
-    // Track observed playing progress for the managed song
-    if (next.playerState === 'PLAYING' && (isSameTrack || next.current === null)) {
+    // Track observed playing progress ONLY when current explicitly matches our managed songRef
+    if (next.playerState === 'PLAYING' && isSameTrack) {
+      managed.confirmed = true;
       managed.observedPlaying = true;
       managed.lastObservedState = 'PLAYING';
+      if (next.playbackContext) {
+        managed.playbackContext = next.playbackContext;
+      }
       if (next.durationMs > 0) {
         managed.durationMs = next.durationMs;
       }
@@ -793,39 +884,83 @@ export class FoliaPlayerMonitor {
       return;
     }
 
-    // Normal pause MUST NEVER trigger auto-advance
+    // Normal pause MUST NEVER trigger auto-advance (A14)
     if (next.playerState === 'PAUSED') {
-      managed.lastObservedState = 'PAUSED';
-      if (isSameTrack && next.positionMs > managed.maxObservedPositionMs) {
-        managed.maxObservedPositionMs = next.positionMs;
+      if (isSameTrack) {
+        managed.confirmed = true;
+        managed.lastObservedState = 'PAUSED';
+        if (next.playbackContext) {
+          managed.playbackContext = next.playbackContext;
+        }
+        if (next.positionMs > managed.maxObservedPositionMs) {
+          managed.maxObservedPositionMs = next.positionMs;
+        }
+        return;
+      }
+      // If user manually switched to a different track and paused it while our track was active
+      if (next.current && !isSameTrack && managed.observedPlaying) {
+        managed.detached = true;
+        this.onManagedTrackDetached?.(managed.trackId, next.current);
       }
       return;
     }
 
-    // Calculate best progress estimate just before transition
-    const prevEstimatedMs = prev ? estimateFoliaPositionMs(prev, now) : managed.maxObservedPositionMs;
-    const peakPosMs = Math.max(managed.maxObservedPositionMs, prevEstimatedMs, next.positionMs);
-    const effectiveDurationMs = managed.durationMs || next.durationMs || prev?.durationMs || 0;
+    // Calculate best progress estimate right before this transition
+    const prevWasSame = Boolean(prev?.current && matchesFoliaSongRef(prev.current, managed.songRef));
+    const prevEstimatedMs =
+      prev && prevWasSame ? estimateFoliaPositionMs(prev, now) : managed.maxObservedPositionMs;
+    const peakPosMs = Math.max(
+      managed.maxObservedPositionMs,
+      prevEstimatedMs,
+      isSameTrack ? next.positionMs : 0,
+    );
+    const effectiveDurationMs =
+      managed.durationMs ||
+      (isSameTrack ? next.durationMs : 0) ||
+      (prevWasSame ? prev?.durationMs || 0 : 0);
+
+    // Near-end threshold: within last 5s (or 80% for very short tracks <= 5s)
+    // Unknown duration (<= 0) NEVER qualifies for auto-advance (F3)
     const nearEndThresholdMs =
-      effectiveDurationMs > 0 ? Math.max(0, effectiveDurationMs - 5000) : 0;
+      effectiveDurationMs > 5000
+        ? effectiveDurationMs - 5000
+        : effectiveDurationMs > 0
+          ? Math.floor(effectiveDurationMs * 0.8)
+          : Infinity;
     const reachedNearEnd = effectiveDurationMs > 0 && peakPosMs >= nearEndThresholdMs;
 
-    // Only consider natural end if we previously observed the track actively PLAYING
-    const wasPlaying = managed.observedPlaying && managed.lastObservedState === 'PLAYING';
-    if (!wasPlaying) return;
+    // Context continuity check: if playbackContext abruptly switched away while far from end, do NOT treat as natural end
+    const contextChangedMidTrack = Boolean(
+      managed.playbackContext &&
+        next.playbackContext &&
+        managed.playbackContext !== next.playbackContext &&
+        !reachedNearEnd,
+    );
 
-    // Case 1: Folia transitioned from PLAYING -> IDLE (current cleared or finished near end)
+    // If user manually switched Folia to an unrelated song before our track reached near end:
+    // detach control immediately and NEVER pause/override/auto-advance the foreign song (F2 / D01)
+    if (next.current && !isSameTrack && !reachedNearEnd) {
+      if (managed.confirmed || managed.observedPlaying) {
+        managed.detached = true;
+        this.onManagedTrackDetached?.(managed.trackId, next.current);
+      }
+      return;
+    }
+
+    // Only consider natural end if we previously observed the managed track actively PLAYING
+    const wasPlaying = managed.observedPlaying && managed.lastObservedState === 'PLAYING';
+    if (!wasPlaying || contextChangedMidTrack) return;
+
+    // Case 1: Folia transitioned from PLAYING -> IDLE near end of song (A15)
+    // Manual stop mid-song (e.g. 10s of 240s -> IDLE, current=null) does NOT reach nearEnd, so NEVER auto-advances (A13)
     if (next.playerState === 'IDLE') {
-      const elapsedSinceStartMs = now - managed.startedAtMs;
-      const naturalIdleEnd =
-        reachedNearEnd || (next.current === null && elapsedSinceStartMs >= 800);
-      if (naturalIdleEnd) {
+      if (reachedNearEnd) {
         this.fireManagedTrackEnded(managed.trackId);
       }
       return;
     }
 
-    // Case 2: Folia auto-advanced to another song right after managed track reached near end
+    // Case 2: Folia transitioned to another song right after managed track reached near end
     if (next.current && !isSameTrack && reachedNearEnd) {
       this.fireManagedTrackEnded(managed.trackId);
     }
@@ -855,6 +990,8 @@ export class FoliaPlayerMonitor {
       this.ws = null;
       try {
         s.removeAllListeners();
+        // Prevent Node from throwing unhandled 'error' when terminating a CONNECTING socket
+        s.on('error', () => {});
         if (s.readyState === WebSocket.OPEN || s.readyState === WebSocket.CONNECTING) {
           s.terminate();
         }

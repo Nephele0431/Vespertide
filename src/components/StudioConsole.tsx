@@ -183,6 +183,10 @@ export function StudioConsole({
           .updatePlayback({ isPlaying: !current.playback.isPlaying })
           .catch((e) => notify(e.message));
       } else if (cmd === 'toggle-mute') {
+        if (current.foliaBridge.takeoverMode || current.playback.playbackEngine === 'folia') {
+          notify('Folia 接管模式下暂不支持主控台静音，请在 Folia 客户端调节音量');
+          return;
+        }
         void sync
           .updatePlayback({ muted: !current.playback.muted })
           .catch((e) => notify(e.message));
@@ -697,6 +701,22 @@ export function StudioConsole({
             </div>
           ) : (
             <>
+              {state.storageHealth?.saveBlocked && (
+                <div className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 flex items-start gap-2.5 text-xs text-rose-800 dark:text-rose-200">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-semibold">
+                      本地数据保护已触发：本次会话已暂停自动覆盖写入，以防止原有配置或加密凭证丢失
+                    </div>
+                    {state.storageHealth.roomsLoadError && (
+                      <div>{state.storageHealth.roomsLoadError}</div>
+                    )}
+                    {state.storageHealth.vaultLoadError && (
+                      <div>{state.storageHealth.vaultLoadError}</div>
+                    )}
+                  </div>
+                </div>
+              )}
               {/* Persistent Unified Audio/Video Media Player Engine (stays mounted across all tabs) */}
               <MediaPlayerEngine
                 playback={state.playback}
@@ -975,7 +995,7 @@ export function StudioConsole({
                                   ? 'border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
                                   : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                               }`}
-                              title="通过网易云、QQ音乐、酷狗或B站歌单/收藏夹链接批量导入空闲队列"
+                              title="通过网易云、QQ音乐或B站歌单/收藏夹链接批量导入空闲队列"
                             >
                               <Link2 className="w-3.5 h-3.5" />
                               导入歌单

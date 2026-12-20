@@ -721,21 +721,21 @@ async function runRegressionTests() {
       const prevA = bundle2.roomManager.previewPortableConfigImport(v1KugouOnly);
       assert.equal(prevA.valid, true);
       assert.ok(prevA.warnings.some((w) => w.includes('酷狗')));
-      const afterA = bundle2.roomManager.importPortableConfig('LIVE01', v1KugouOnly);
+      const afterA = await bundle2.roomManager.importPortableConfig('LIVE01', v1KugouOnly);
       assert.deepEqual(afterA.rules.enabledLocalSources, []);
       assert.deepEqual(afterA.rules.sourcePriority, ['qqmusic', 'netease', 'bilibili']);
       assert.equal(afterA.rules.mergeSearchResults, false);
       assert.equal(afterA.rules.preferOriginalVersion, false);
 
       // Edge case B: v1 config with Folia-only -> enabledLocalSources = []
-      const afterB = bundle2.roomManager.importPortableConfig('LIVE01', {
+      const afterB = await bundle2.roomManager.importPortableConfig('LIVE01', {
         schemaVersion: 1,
         rules: { enabledSources: ['folia'], autoVipFallback: false },
       });
       assert.deepEqual(afterB.rules.enabledLocalSources, []);
 
       // Edge case C: v1 config with NetEase + autoVipFallback (Bilibili fallback-only)
-      const afterC = bundle2.roomManager.importPortableConfig('LIVE01', {
+      const afterC = await bundle2.roomManager.importPortableConfig('LIVE01', {
         schemaVersion: 1,
         rules: { enabledSources: ['netease'], autoVipFallback: true },
       });

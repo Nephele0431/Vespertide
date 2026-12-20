@@ -31,7 +31,7 @@ interface ObsOverlayRendererProps {
 }
 
 const BUILTIN_SKINS = new Set<BuiltinOverlaySkin>(['glass', 'minimal', 'vinyl', 'video']);
-const SUPPORTED_SOURCES_HINT = '支持网易云 · QQ音乐 · 酷狗 · B站 · Folia';
+const SUPPORTED_SOURCES_HINT = '支持网易云 · QQ音乐 · B站 · Folia';
 
 type OverlayContainerStyle = CSSProperties & {
   '--overlay-width'?: string;

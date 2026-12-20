@@ -5,7 +5,8 @@ export type MediaSource =
   | 'bilibili_video'
   | 'bilibili_audio'
   | 'folia'
-  | 'direct';
+  | 'direct'
+  | 'unknown';
 
 export type LocalPlatformSource = 'netease' | 'qqmusic' | 'bilibili';
 
@@ -148,6 +149,8 @@ export interface MediaTrack {
   embedUrl?: string;
   isIdleTrack?: boolean;
   retiredSource?: boolean;
+  unknownSource?: boolean;
+  originalSource?: string;
   versionTag?: TrackVersionTag;
   alternateCandidates?: SearchResultItem[];
 }
@@ -201,6 +204,7 @@ export interface PlaybackState {
   streamWarning?: string;
   playbackEngine?: 'local' | 'folia';
   externalPlaybackStarted?: boolean;
+  foliaConfirmationState?: 'idle' | 'awaiting' | 'confirmed' | 'unconfirmed' | 'detached';
   playbackError?: string;
   foliaPlayerState?: FoliaPlayerState;
   foliaPlaybackContext?: string;
@@ -351,6 +355,11 @@ export interface RoomState {
   liveBridge: LiveBridgeStatus;
   danmakuLog: DanmakuEventItem[];
   devices: ConnectedDevice[];
+  storageHealth?: {
+    roomsLoadError?: string;
+    vaultLoadError?: string;
+    saveBlocked?: boolean;
+  };
 }
 
 export interface PortableFoliaPreferences {

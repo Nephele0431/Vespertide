@@ -79,10 +79,20 @@ export function MediaPlayerEngine({
   const showEmbedPlayer = Boolean(
     !isFoliaEngine && track && hasEmbed && ((!hasStream && playback.isPlaying) || useEmbedFallback),
   );
-  const foliaFailed = isFoliaEngine && playback.externalPlaybackStarted === false;
+  const foliaAwaiting = isFoliaEngine && playback.foliaConfirmationState === 'awaiting';
+  const foliaDetached = isFoliaEngine && playback.foliaConfirmationState === 'detached';
+  const foliaFailed = Boolean(
+    isFoliaEngine &&
+      !foliaAwaiting &&
+      (playback.externalPlaybackStarted === false ||
+        playback.foliaConfirmationState === 'unconfirmed' ||
+        foliaDetached),
+  );
   const canSeekFolia = Boolean(
     isFoliaEngine &&
+      !foliaAwaiting &&
       !foliaFailed &&
+      !foliaDetached &&
       playback.foliaControlCapabilities?.seek !== false &&
       (playback.foliaDurationSec || track?.durationSec || 0) > 0,
   );
@@ -130,7 +140,7 @@ export function MediaPlayerEngine({
 
     const computePos = () => {
       const basePos = Math.max(0, playback.positionSec || 0);
-      if (!playback.isPlaying || foliaFailed) {
+      if (!playback.isPlaying || foliaFailed || foliaAwaiting || foliaDetached) {
         return durationCap > 0 ? Math.min(durationCap, basePos) : basePos;
       }
       const anchor = playback.foliaSampledAtMs || playback.updatedAt || Date.now();
@@ -140,7 +150,7 @@ export function MediaPlayerEngine({
     };
 
     setLocalTime(computePos());
-    if (!playback.isPlaying || foliaFailed) {
+    if (!playback.isPlaying || foliaFailed || foliaAwaiting || foliaDetached) {
       return;
     }
 
@@ -151,6 +161,8 @@ export function MediaPlayerEngine({
   }, [
     isFoliaEngine,
     foliaFailed,
+    foliaAwaiting,
+    foliaDetached,
     track?.id,
     track?.durationSec,
     playback.isPlaying,
@@ -494,11 +506,15 @@ export function MediaPlayerEngine({
                   <div className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-violet-200 dark:border-violet-800/70 bg-violet-50/70 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300 whitespace-nowrap">
                     <Sparkles className="w-3.5 h-3.5" />
                     <span>
-                      {foliaFailed
-                        ? 'Folia 播放未启动'
-                        : playback.foliaPlayerState === 'PAUSED'
-                          ? 'Folia 已暂停'
-                          : 'Folia 外部播放'}
+                      {foliaAwaiting
+                        ? '等待 Folia 确认'
+                        : foliaDetached
+                          ? 'Folia 已脱离接管'
+                          : foliaFailed
+                            ? 'Folia 播放未启动'
+                            : playback.foliaPlayerState === 'PAUSED'
+                              ? 'Folia 已暂停'
+                              : 'Folia 外部播放'}
                     </span>
                   </div>
                 ) : (

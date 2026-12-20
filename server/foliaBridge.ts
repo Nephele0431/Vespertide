@@ -20,7 +20,22 @@ export const FOLIA_TIMEOUTS = {
   control: 12000,
 } as const;
 
-export type FoliaErrorKind = 'network' | 'timeout' | 'auth' | 'business' | 'parse' | 'validation';
+export type FoliaErrorKind =
+  | 'network'
+  | 'timeout'
+  | 'auth'
+  | 'service_unavailable'
+  | 'protocol'
+  | 'business'
+  | 'parse'
+  | 'validation';
+
+export type FoliaFailureCategory =
+  | 'auth_failed'
+  | 'service_unavailable'
+  | 'single_track_failed'
+  | 'protocol_error'
+  | 'unknown';
 
 export type FoliaControlAction = 'pause' | 'resume' | 'next' | 'prev' | 'seek';
 
@@ -102,8 +117,10 @@ export interface FoliaPlayResult {
   provider?: string;
   matchedTitle?: string;
   errorKind?: FoliaErrorKind;
+  failureCategory?: FoliaFailureCategory;
   errorCode?: string;
   status?: number;
+  cancelled?: boolean;
 }
 
 export interface FoliaAutoDetectResult {
@@ -293,6 +310,77 @@ function sanitizeSafeErrorText(raw?: string): string {
     .slice(0, 180);
 }
 
+const SINGLE_TRACK_ERROR_CODES = new Set([
+  'INVALID_STAGE_PLAYER_PLAY_SONG_ID',
+  'FOLIA_NO_MATCH',
+  'FOLIA_UNSUPPORTED_SOURCE',
+  'RETIRED_SOURCE',
+  'SONG_NOT_FOUND',
+  'TRACK_NOT_FOUND',
+  'TRACK_UNAVAILABLE',
+  'PROVIDER_UNSUPPORTED',
+  'UNSUPPORTED_PROVIDER',
+]);
+
+const SERVICE_UNAVAILABLE_ERROR_CODES = new Set([
+  'STAGE_PLAY_UNAVAILABLE',
+  'STAGE_PLAY_TIMEOUT',
+  'STAGE_API_NOT_READY',
+  'STAGE_MODE_DISABLED',
+  'SERVICE_UNAVAILABLE',
+  'PLAYER_NOT_READY',
+  'RATE_LIMITED',
+  'TOO_MANY_REQUESTS',
+  'TIMEOUT',
+  'NETWORK_ERROR',
+  'INVALID_JSON',
+  'INVALID_STATUS_PAYLOAD',
+  'UNEXPECTED_REDIRECT',
+  'PLAY_NOT_CONFIRMED',
+  'INVALID_BASE_URL',
+]);
+
+export function classifyFoliaFailure(result: {
+  errorKind?: FoliaErrorKind;
+  errorCode?: string;
+  status?: number;
+}): FoliaFailureCategory {
+  const code = String(result.errorCode || '').trim().toUpperCase();
+  const status = typeof result.status === 'number' ? result.status : 0;
+
+  if (result.errorKind === 'auth' || status === 401 || status === 403 || code === 'UNAUTHORIZED' || code === 'FORBIDDEN') {
+    return 'auth_failed';
+  }
+  if (
+    result.errorKind === 'network' ||
+    result.errorKind === 'timeout' ||
+    result.errorKind === 'service_unavailable' ||
+    result.errorKind === 'parse' ||
+    status === 408 ||
+    status === 429 ||
+    status >= 500 ||
+    SERVICE_UNAVAILABLE_ERROR_CODES.has(code)
+  ) {
+    return 'service_unavailable';
+  }
+  if (SINGLE_TRACK_ERROR_CODES.has(code)) {
+    return 'single_track_failed';
+  }
+  if (result.errorKind === 'validation' && code === 'INVALID_BASE_URL') {
+    return 'service_unavailable';
+  }
+  if (result.errorKind === 'validation') {
+    return 'single_track_failed';
+  }
+  if (result.errorKind === 'protocol' || (status >= 400 && status < 500)) {
+    return 'protocol_error';
+  }
+  if (result.errorKind === 'business') {
+    return 'protocol_error';
+  }
+  return 'unknown';
+}
+
 export function formatFoliaErrorMessage(
   result: {
     errorKind?: FoliaErrorKind;
@@ -306,6 +394,12 @@ export function formatFoliaErrorMessage(
   if (code === 'INVALID_STAGE_PLAYER_PLAY_SONG_ID') {
     return `Folia 已连接，但歌曲 ID 或音源引用无效（${code}）。`;
   }
+  if (code === 'STAGE_PLAY_UNAVAILABLE') {
+    return `Folia 播放服务暂不可用（${code}），已保留当前曲目与队列，请稍后重试。`;
+  }
+  if (code === 'STAGE_PLAY_TIMEOUT') {
+    return `Folia 播放响应超时（${code}），已保留当前曲目与队列，正在核对实际播放状态。`;
+  }
   if (code === 'INVALID_STAGE_PLAYER_CONTROL_ACTION') {
     return `Folia 不支持该播控指令（${code}）。`;
   }
@@ -315,13 +409,19 @@ export function formatFoliaErrorMessage(
   if (result.errorKind === 'auth' || result.status === 401 || result.status === 403) {
     return context === 'health' || context === 'status'
       ? 'Folia 服务已启动，但 Bearer Token 无效或未配置，请检查 Folia 舞台设置。'
-      : 'Folia Bearer Token 校验失败，请检查 Folia 舞台设置中的令牌。';
+      : 'Folia Bearer Token 校验失败，请检查 Folia 舞台设置中的令牌（已保留队列）。';
   }
-  if (result.errorKind === 'timeout') {
-    if (context === 'play') return 'Folia 播放请求超时，请检查 Folia 客户端状态后重试。';
+  if (result.errorKind === 'timeout' || result.status === 504 || result.status === 408) {
+    if (context === 'play') return 'Folia 播放请求超时，已保留当前曲目与队列，请核对 Folia 状态后重试。';
     if (context === 'search') return 'Folia 搜索请求超时，请稍后重试。';
     if (context === 'control') return 'Folia 播控请求超时，请稍后重试。';
     return '连接本地 Folia Stage 超时，请确认 Folia 正在运行。';
+  }
+  if (result.errorKind === 'service_unavailable' || result.status === 429 || (result.status && result.status >= 500)) {
+    const codePart = code ? `（${code}）` : result.status ? `（HTTP ${result.status}）` : '';
+    return context === 'play'
+      ? `Folia 服务暂不可用${codePart}，已保留当前曲目与队列，请稍后重试。`
+      : `Folia 服务暂不可用${codePart}，请稍后重试。`;
   }
   if (result.errorKind === 'network') {
     return '未检测到本地 Folia Stage 服务，请确认 Folia 已启动并开启 Stage API。';
@@ -397,7 +497,7 @@ export async function foliaFetchJson<T>(
         ok: false,
         status: res.status,
         data: null,
-        errorKind: 'business',
+        errorKind: 'service_unavailable',
         errorCode: 'UNEXPECTED_REDIRECT',
         errorText: `Folia Stage 返回了重定向响应（HTTP ${res.status}）`,
       };
@@ -422,7 +522,15 @@ export async function foliaFetchJson<T>(
           ? errObj.code.trim()
           : res.status === 401
             ? 'UNAUTHORIZED'
-            : undefined;
+            : res.status === 403
+              ? 'FORBIDDEN'
+              : res.status === 504
+                ? 'STAGE_PLAY_TIMEOUT'
+                : res.status === 503
+                  ? 'SERVICE_UNAVAILABLE'
+                  : res.status === 429
+                    ? 'RATE_LIMITED'
+                    : undefined;
       const errorText =
         typeof errObj?.error === 'string' && errObj.error.trim()
           ? errObj.error.trim()
@@ -430,12 +538,30 @@ export async function foliaFetchJson<T>(
             ? errObj.message.trim()
             : rawText.trim().slice(0, 160) || undefined;
       const details = errObj?.details;
+      const upperCode = String(errorCode || '').toUpperCase();
+
+      let errorKind: FoliaErrorKind;
+      if (res.status === 401 || res.status === 403) {
+        errorKind = 'auth';
+      } else if (res.status === 408 || res.status === 504 || upperCode === 'STAGE_PLAY_TIMEOUT') {
+        errorKind = 'timeout';
+      } else if (
+        res.status === 429 ||
+        res.status >= 500 ||
+        SERVICE_UNAVAILABLE_ERROR_CODES.has(upperCode)
+      ) {
+        errorKind = 'service_unavailable';
+      } else if (SINGLE_TRACK_ERROR_CODES.has(upperCode)) {
+        errorKind = 'business';
+      } else {
+        errorKind = 'protocol';
+      }
 
       return {
         ok: false,
         status: res.status,
         data: (parsed as T | null) ?? null,
-        errorKind: res.status === 401 || res.status === 403 ? 'auth' : 'business',
+        errorKind,
         errorCode,
         errorText: sanitizeSafeErrorText(errorText),
         details,
@@ -1155,6 +1281,7 @@ async function sendFoliaPlaySongRef(
       message: formatFoliaErrorMessage(res, 'play'),
       songRef,
       errorKind: res.errorKind,
+      failureCategory: classifyFoliaFailure(res),
       errorCode: res.errorCode,
       status: res.status,
     };
@@ -1163,9 +1290,10 @@ async function sendFoliaPlaySongRef(
   if (!res.data || res.data.ok !== true) {
     return {
       ok: false,
-      message: 'Folia 舞台播放请求未确认启动（响应 ok 不为 true）。',
+      message: 'Folia 舞台播放请求未确认启动（响应 ok 不为 true），已保留当前曲目与队列。',
       songRef,
-      errorKind: 'business',
+      errorKind: 'service_unavailable',
+      failureCategory: 'service_unavailable',
       errorCode: 'PLAY_NOT_CONFIRMED',
       status: res.status,
     };
@@ -1173,7 +1301,7 @@ async function sendFoliaPlaySongRef(
 
   return {
     ok: true,
-    message: `已推送至 Folia 舞台播放：${titleForMessage}`,
+    message: `已提交至 Folia 舞台，等待确认播放：${titleForMessage}`,
     songRef:
       typeof res.data.songRef === 'string' && res.data.songRef.trim()
         ? res.data.songRef.trim()
@@ -1194,7 +1322,36 @@ export async function triggerFoliaStagePlay(
   track: MediaTrack,
   baseUrl: string,
   token?: string,
+  options?: {
+    shouldContinue?: () => boolean;
+    serializePlay?: <T>(fn: () => Promise<T>) => Promise<T>;
+  },
 ): Promise<FoliaPlayResult> {
+  const canContinue = () => (options?.shouldContinue ? options.shouldContinue() : true);
+  const dispatchPlay = (songRef: string, titleForMessage: string): Promise<FoliaPlayResult> => {
+    const exec = async (): Promise<FoliaPlayResult> => {
+      if (!canContinue()) {
+        return {
+          ok: false,
+          cancelled: true,
+          message: '点播请求已过期取消',
+          failureCategory: 'unknown',
+        };
+      }
+      return sendFoliaPlaySongRef(songRef, titleForMessage, baseUrl, token);
+    };
+    return options?.serializePlay ? options.serializePlay(exec) : exec();
+  };
+
+  if (!canContinue()) {
+    return {
+      ok: false,
+      cancelled: true,
+      message: '点播请求已过期取消',
+      failureCategory: 'unknown',
+    };
+  }
+
   // 1. Folia-exclusive track: play directly via canonical songRef without re-searching
   if (track.source === 'folia') {
     let songRef: string;
@@ -1205,36 +1362,34 @@ export async function triggerFoliaStagePlay(
         ok: false,
         message: err instanceof Error ? `Folia 歌曲引用无效：${err.message}` : 'Folia 歌曲引用无效',
         errorKind: 'validation',
+        failureCategory: 'single_track_failed',
         errorCode: 'INVALID_STAGE_PLAYER_PLAY_SONG_ID',
       };
     }
-    return sendFoliaPlaySongRef(songRef, track.title, baseUrl, token);
+    return dispatchPlay(songRef, track.title);
   }
 
   // 2. If already reliably matched earlier, reuse matchedFoliaSongRef
   if (track.matchedFoliaSongRef) {
-    return sendFoliaPlaySongRef(
-      track.matchedFoliaSongRef,
-      track.matchedFoliaTitle || track.title,
-      baseUrl,
-      token,
-    );
+    return dispatchPlay(track.matchedFoliaSongRef, track.matchedFoliaTitle || track.title);
   }
 
-  // 3. Reject retired Kugou or unsupported external direct URLs immediately
+  // 3. Reject retired Kugou, unknown sources, or unsupported external direct URLs immediately
   if (track.source === 'kugou') {
     return {
       ok: false,
       message: `《${track.title}》来自已下架的酷狗音源，请先重新匹配后再播放。`,
       errorKind: 'business',
+      failureCategory: 'single_track_failed',
       errorCode: 'RETIRED_SOURCE',
     };
   }
-  if (track.source === 'direct') {
+  if (track.source === 'direct' || track.source === 'unknown') {
     return {
       ok: false,
-      message: `Folia 舞台模式不支持外部直链曲目《${track.title}》。`,
+      message: `Folia 舞台模式不支持该来源曲目《${track.title}》。`,
       errorKind: 'business',
+      failureCategory: 'single_track_failed',
       errorCode: 'FOLIA_UNSUPPORTED_SOURCE',
     };
   }
@@ -1248,6 +1403,7 @@ export async function triggerFoliaStagePlay(
       ok: false,
       message: `《${track.title}》为 B站视频/切片内容，Folia 舞台模式不支持播放。`,
       errorKind: 'business',
+      failureCategory: 'single_track_failed',
       errorCode: 'FOLIA_UNSUPPORTED_SOURCE',
     };
   }
@@ -1259,11 +1415,15 @@ export async function triggerFoliaStagePlay(
     : track.artist.trim();
   const searchQuery = [track.title.trim(), searchArtist].filter(Boolean).join(' ').trim();
   const searchRes = await searchFoliaStageDetailed(searchQuery, baseUrl, token, 10);
+  if (!canContinue()) {
+    return { ok: false, cancelled: true, message: '点播请求已过期取消', failureCategory: 'unknown' };
+  }
   if (!searchRes.ok) {
     return {
       ok: false,
       message: searchRes.errorMessage || 'Folia 曲库搜索失败',
       errorKind: searchRes.errorKind,
+      failureCategory: classifyFoliaFailure(searchRes),
       errorCode: searchRes.errorCode,
       status: searchRes.status,
     };
@@ -1278,6 +1438,7 @@ export async function triggerFoliaStagePlay(
         ? `《${track.title}》为 B站音视频内容，在 Folia 曲库中未找到可靠对应曲目（已跳过，避免误播无关歌曲）。`
         : `Folia 曲库中未找到与《${track.title}》可靠的匹配结果（版本/歌手/时长不一致）。`,
       errorKind: 'business',
+      failureCategory: 'single_track_failed',
       errorCode: isBili ? 'FOLIA_UNSUPPORTED_SOURCE' : 'FOLIA_NO_MATCH',
     };
   }
@@ -1290,11 +1451,12 @@ export async function triggerFoliaStagePlay(
       ok: false,
       message: err instanceof Error ? err.message : 'Folia 匹配歌曲缺少有效引用',
       errorKind: 'validation',
+      failureCategory: 'single_track_failed',
       errorCode: 'INVALID_STAGE_PLAYER_PLAY_SONG_ID',
     };
   }
 
-  return sendFoliaPlaySongRef(matchedRef, best.title, baseUrl, token);
+  return dispatchPlay(matchedRef, best.title);
 }
 
 function isActionDisallowedByCapabilities(

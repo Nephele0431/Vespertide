@@ -423,14 +423,37 @@ function setupTray() {
   updateTrayMenu();
 }
 
-function setupIpcHandlers() {
-  ipcMain.handle('desktop:get-state', () => getPublicDesktopState());
+function isTrustedAppOrigin(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    return parsed.origin === `http://127.0.0.1:${serverPort}`;
+  } catch {
+    return false;
+  }
+}
 
-  ipcMain.handle('desktop:window-minimize', () => {
+function assertTrustedIpcSender(event) {
+  const senderUrl = event?.senderFrame?.url || event?.sender?.getURL?.() || '';
+  if (!isTrustedAppOrigin(senderUrl)) {
+    throw new Error('已拒绝来自非受信任来源的桌面 IPC 调用');
+  }
+}
+
+function handleTrustedIpc(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    assertTrustedIpcSender(event);
+    return handler(event, ...args);
+  });
+}
+
+function setupIpcHandlers() {
+  handleTrustedIpc('desktop:get-state', () => getPublicDesktopState());
+
+  handleTrustedIpc('desktop:window-minimize', () => {
     if (mainWindow) mainWindow.minimize();
   });
 
-  ipcMain.handle('desktop:window-toggle-maximize', () => {
+  handleTrustedIpc('desktop:window-toggle-maximize', () => {
     if (!mainWindow) return false;
     if (mainWindow.isMaximized()) {
       mainWindow.unmaximize();
@@ -441,7 +464,7 @@ function setupIpcHandlers() {
     return mainWindow.isMaximized();
   });
 
-  ipcMain.handle('desktop:window-close', () => {
+  handleTrustedIpc('desktop:window-close', () => {
     if (!mainWindow) return;
     if (desktopPrefs.closeToTray) {
       mainWindow.hide();
@@ -451,7 +474,7 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.handle('desktop:set-always-on-top', (_event, enabled) => {
+  handleTrustedIpc('desktop:set-always-on-top', (_event, enabled) => {
     desktopPrefs.alwaysOnTop = Boolean(enabled);
     if (mainWindow) mainWindow.setAlwaysOnTop(desktopPrefs.alwaysOnTop);
     saveDesktopPrefs();
@@ -460,14 +483,14 @@ function setupIpcHandlers() {
     return getPublicDesktopState();
   });
 
-  ipcMain.handle('desktop:set-close-to-tray', (_event, enabled) => {
+  handleTrustedIpc('desktop:set-close-to-tray', (_event, enabled) => {
     desktopPrefs.closeToTray = Boolean(enabled);
     saveDesktopPrefs();
     broadcastDesktopState();
     return getPublicDesktopState();
   });
 
-  ipcMain.handle('desktop:set-global-hotkeys', (_event, enabled) => {
+  handleTrustedIpc('desktop:set-global-hotkeys', (_event, enabled) => {
     desktopPrefs.globalHotkeysEnabled = Boolean(enabled);
     registerHotkeys();
     saveDesktopPrefs();
@@ -475,18 +498,18 @@ function setupIpcHandlers() {
     return getPublicDesktopState();
   });
 
-  ipcMain.handle('desktop:open-data-folder', async () => {
+  handleTrustedIpc('desktop:open-data-folder', async () => {
     await shell.openPath(dataDir);
     return true;
   });
 
-  ipcMain.handle('desktop:open-skin-mods-folder', async () => {
+  handleTrustedIpc('desktop:open-skin-mods-folder', async () => {
     fs.mkdirSync(skinModsDir, { recursive: true });
     await shell.openPath(skinModsDir);
     return true;
   });
 
-  ipcMain.handle('desktop:save-updater-config', (_event, cfg) => {
+  handleTrustedIpc('desktop:save-updater-config', (_event, cfg) => {
     if (cfg && typeof cfg === 'object') {
       if (typeof cfg.githubRepo === 'string') {
         const trimmed = cfg.githubRepo.trim();
@@ -506,10 +529,10 @@ function setupIpcHandlers() {
     return getPublicDesktopState();
   });
 
-  ipcMain.handle('desktop:check-for-updates', () => runUpdateCheck(false));
-  ipcMain.handle('desktop:download-hot-update', () => runDownloadHotUpdate());
+  handleTrustedIpc('desktop:check-for-updates', () => runUpdateCheck(false));
+  handleTrustedIpc('desktop:download-hot-update', () => runDownloadHotUpdate());
 
-  ipcMain.handle('desktop:apply-hot-update', () => {
+  handleTrustedIpc('desktop:apply-hot-update', () => {
     isQuitting = true;
     if (activeRoomManager && typeof activeRoomManager.flushPersist === 'function') {
       activeRoomManager.flushPersist();
@@ -519,7 +542,7 @@ function setupIpcHandlers() {
     return true;
   });
 
-  ipcMain.handle('desktop:open-external-url', async (_event, url) => {
+  handleTrustedIpc('desktop:open-external-url', async (_event, url) => {
     try {
       const parsed = new URL(String(url || ''));
       if (parsed.protocol === 'https:') {
@@ -564,9 +587,20 @@ async function startEmbeddedServerWithRollback(preferredPort) {
 
 function ensureDesktopVaultKey() {
   if (process.env.SYNCBEAT_VAULT_KEY) return;
+  const safeKeyPath = path.join(dataDir, '.vault-key.safe');
+  const legacyKeyPath = path.join(dataDir, '.vault-key');
+  const vaultFilePath = path.join(dataDir, '.credentials.enc');
+
   try {
-    if (!safeStorage || !safeStorage.isEncryptionAvailable()) return;
-    const safeKeyPath = path.join(dataDir, '.vault-key.safe');
+    if (!safeStorage || !safeStorage.isEncryptionAvailable()) {
+      // If a safeStorage-protected key already exists, NEVER fall back to generating a new plain key!
+      if (fs.existsSync(safeKeyPath)) {
+        process.env.SYNCBEAT_VAULT_KEY_UNAVAILABLE = '1';
+        console.error('[SyncBeat Main] OS safeStorage unavailable while .vault-key.safe exists; blocking vault overwrite.');
+      }
+      return;
+    }
+
     if (fs.existsSync(safeKeyPath)) {
       const encryptedBuf = fs.readFileSync(safeKeyPath);
       const decrypted = safeStorage.decryptString(encryptedBuf).trim();
@@ -574,13 +608,43 @@ function ensureDesktopVaultKey() {
         process.env.SYNCBEAT_VAULT_KEY = decrypted;
         return;
       }
+      // Existing .vault-key.safe could not be decrypted cleanly — NEVER overwrite it!
+      process.env.SYNCBEAT_VAULT_KEY_UNAVAILABLE = '1';
+      console.error('[SyncBeat Main] Existing .vault-key.safe decrypted to invalid key; refusing to overwrite.');
+      return;
     }
+
+    // Migrate an existing legacy .vault-key into .vault-key.safe without changing the underlying key
+    if (fs.existsSync(legacyKeyPath)) {
+      const existingRaw = fs.readFileSync(legacyKeyPath, 'utf8').trim();
+      if (existingRaw.length >= 32) {
+        const encryptedBuf = safeStorage.encryptString(existingRaw);
+        const tmpSafePath = `${safeKeyPath}.tmp`;
+        fs.writeFileSync(tmpSafePath, encryptedBuf, { mode: 0o600 });
+        fs.renameSync(tmpSafePath, safeKeyPath);
+        process.env.SYNCBEAT_VAULT_KEY = existingRaw;
+        return;
+      }
+    }
+
+    // If an encrypted vault already exists without any readable key, refuse to create a fresh key
+    if (fs.existsSync(vaultFilePath)) {
+      process.env.SYNCBEAT_VAULT_KEY_UNAVAILABLE = '1';
+      console.error('[SyncBeat Main] .credentials.enc exists without readable vault key; blocking overwrite.');
+      return;
+    }
+
     const freshKey = crypto.randomBytes(32).toString('hex');
     const encryptedBuf = safeStorage.encryptString(freshKey);
-    fs.writeFileSync(safeKeyPath, encryptedBuf, { mode: 0o600 });
+    const tmpSafePath = `${safeKeyPath}.tmp`;
+    fs.writeFileSync(tmpSafePath, encryptedBuf, { mode: 0o600 });
+    fs.renameSync(tmpSafePath, safeKeyPath);
     process.env.SYNCBEAT_VAULT_KEY = freshKey;
-  } catch {
-    // Fall back to server-managed vault key if OS keychain is unavailable
+  } catch (err) {
+    if (fs.existsSync(safeKeyPath) || fs.existsSync(vaultFilePath)) {
+      process.env.SYNCBEAT_VAULT_KEY_UNAVAILABLE = '1';
+      console.error('[SyncBeat Main] Vault key unlock failed; preserving existing vault without overwrite:', err);
+    }
   }
 }
 
@@ -622,10 +686,29 @@ async function bootDesktopApp() {
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      void shell.openExternal(url);
+    try {
+      const parsed = new URL(String(url || ''));
+      if (parsed.protocol === 'https:') {
+        void shell.openExternal(parsed.toString());
+      }
+    } catch {
+      // ignore invalid URL
     }
     return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isTrustedAppOrigin(targetUrl)) {
+      event.preventDefault();
+      try {
+        const parsed = new URL(String(targetUrl || ''));
+        if (parsed.protocol === 'https:') {
+          void shell.openExternal(parsed.toString());
+        }
+      } catch {
+        // ignore invalid URL
+      }
+    }
   });
 
   mainWindow.on('maximize', broadcastDesktopState);

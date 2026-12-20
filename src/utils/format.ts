@@ -86,10 +86,73 @@ export function formatTimeClock(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
+export function isSafeImageSrc(url?: string): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  if (trimmed.startsWith('//')) return false;
+
+  // Allow same-origin image proxy ONLY when path is exact and target url is http/https
+  if (trimmed.startsWith('/api/proxy/image?')) {
+    try {
+      const parsed = new URL(trimmed, 'http://127.0.0.1');
+      if (parsed.pathname !== '/api/proxy/image') return false;
+      const target = parsed.searchParams.get('url');
+      if (!target) return false;
+      const targetUrl = new URL(target);
+      return targetUrl.protocol === 'https:' || targetUrl.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  }
+
+  // Allow strictly confined local static assets and skin mod assets (reject traversal)
+  if (
+    trimmed.startsWith('/src/assets/') ||
+    trimmed.startsWith('/assets/') ||
+    trimmed.startsWith('/api/skin-mods/')
+  ) {
+    if (trimmed.includes('..') || trimmed.includes('\\')) return false;
+    try {
+      const normalized = new URL(trimmed, 'http://127.0.0.1').pathname;
+      return (
+        normalized.startsWith('/src/assets/') ||
+        normalized.startsWith('/assets/') ||
+        normalized.startsWith('/api/skin-mods/')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 export function isSafeMediaHref(url?: string): boolean {
   if (!url || typeof url !== 'string') return false;
   const trimmed = url.trim();
-  if (trimmed.startsWith('/api/proxy/media?') || trimmed.startsWith('/src/assets/')) {
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  if (trimmed.startsWith('//')) return false;
+
+  if (trimmed.startsWith('/api/proxy/media?')) {
+    try {
+      const parsed = new URL(trimmed, 'http://127.0.0.1');
+      if (parsed.pathname !== '/api/proxy/media') return false;
+      const target = parsed.searchParams.get('url');
+      if (!target) return false;
+      const targetUrl = new URL(target);
+      return targetUrl.protocol === 'https:' || targetUrl.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  }
+  if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/assets/')) {
+    if (trimmed.includes('..') || trimmed.includes('\\')) return false;
     return true;
   }
   try {
